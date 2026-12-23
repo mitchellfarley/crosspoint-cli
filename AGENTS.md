@@ -150,9 +150,10 @@ firmware; pass `--quiet` to silence it.
 
 Commands that take several items (`send`, `pull`, `rm`, `mkdir`) also
 include their result lists on failure. Each `failed` entry has the item's
-path fields plus its own `error` and `message`. When some items worked and
-some did not, the top-level `error` is `partial_failure` (exit 6) and the
-work that succeeded stays done.
+path fields plus its own `error` and `message`. The top-level `error` is the items' own code only when
+nothing succeeded and every failure has the same code. Otherwise it is
+`partial_failure` (exit 6): look at `failed` for each item, and at the
+success lists for the work that was done and stays done.
 
 | `error` | Exit | Meaning and what to do |
 |---|---|---|
@@ -172,7 +173,7 @@ work that succeeded stays done.
 | `setting_not_applied` | 4 | The reader ignored the new value. Read it back with `settings get`. |
 | `device_error` | 4 | Any other refusal by the reader; `message` has its reason (for example a full card). |
 | `transfer_failed` | 5 | An upload or download was cut short. Nothing partial is left behind. Retry once. |
-| `partial_failure` | 6 | Some items failed; see `failed`. |
+| `partial_failure` | 6 | Items failed for different reasons, or some succeeded; see `failed` and the success lists. |
 | `internal_error` | 1 | A bug. Re-run with `-v` and report it. |
 | `interrupted` | 130 | Stopped by Ctrl-C. |
 

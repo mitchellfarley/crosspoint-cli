@@ -123,7 +123,7 @@ Multi-item commands also return their lists; each `failed` entry has its own
 | `setting_not_applied` | 4 | The reader ignored the value; read it back. |
 | `device_error` | 4 | See `message` (for example a full card). |
 | `transfer_failed` | 5 | Retry once; keep the reader awake and near the router. |
-| `partial_failure` | 6 | See `failed`; re-run for those items. |
+| `partial_failure` | 6 | Mixed result: see `failed` per item and the success lists; re-run only what failed. |
 | `internal_error` | 1 | Bug: re-run with `-v` and report. |
 
 ## Recipes
