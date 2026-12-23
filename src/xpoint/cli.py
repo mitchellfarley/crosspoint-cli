@@ -663,8 +663,15 @@ def _cmd_send(ctx: _Context) -> None:
         stopped: Optional[XPointError] = None
         word = "would send" if dry else "sent"
 
-        for job in jobs:
+        clash = _colliding([_join(job.remote_dir, job.name) for job in jobs])
+        for index, job in enumerate(jobs):
             target = _join(job.remote_dir, job.name)
+            if index in clash:
+                # --overwrite is for files that were there before this command started.
+                _fail(job.shown, target, UsageError(
+                    "Not sent: %s and at least one other item of this command would both be "
+                    "sent to %s." % (job.shown, target), hint=_COLLISION_HINT))
+                continue
             if stopped is not None:
                 failures.append(stopped)
                 failed.append(_failure_item(stopped, local=job.shown, remote=target,
@@ -737,6 +744,24 @@ def _cmd_send(ctx: _Context) -> None:
 
 
 # --------------------------------------------------------------------------- pull
+
+def _colliding(keys: Sequence[str]) -> Set[int]:
+    """Positions of the items whose destination, ignoring letter case, is also
+    the destination of another item of the same run."""
+    first: Dict[str, int] = {}
+    clash: Set[int] = set()
+    for index, key in enumerate(keys):
+        key = key.lower()
+        if key in first:
+            clash.update((first[key], index))
+        else:
+            first[key] = index
+    return clash
+
+
+_COLLISION_HINT = ("Transfer them in separate commands with different --to folders, or rename "
+                   "one of them first.")
+
 
 def _local_parts(remote_rel: str) -> Optional[List[str]]:
     parts = [p for p in remote_rel.split("/") if p]
@@ -835,7 +860,14 @@ def _cmd_pull(ctx: _Context) -> None:
 
     word = "would pull" if dry else "pulled"
     stopped: Optional[XPointError] = None
-    for entry, local in jobs:
+    clash = _colliding([os.path.normpath(str(local)) for _, local in jobs])
+    for index, (entry, local) in enumerate(jobs):
+        if index in clash:
+            # --overwrite is for files that were here before this command started.
+            _fail(entry.path, local, LocalPathError(
+                "Not pulled: %s and at least one other item of this command would both be "
+                "saved as %s." % (entry.path, local), hint=_COLLISION_HINT))
+            continue
         if stopped is not None:
             failures.append(stopped)
             failed.append(_failure_item(stopped, remote=entry.path, local=str(local),
