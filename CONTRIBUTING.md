@@ -46,7 +46,7 @@ stand-ins.
 Run one file or one test:
 
 ```sh
-PYTHONPATH=src python3 -m unittest tests.test_sync -v
+PYTHONPATH=src python3 -m unittest tests.test_client -v
 PYTHONPATH=src python3 -m unittest tests.test_cli -k dry_run -v
 ```
 
@@ -65,7 +65,7 @@ from xpoint.cli import main
 
 with MockDevice() as dev:
     dev.add_file("/Books/Example.epub", b"not really an epub")
-    target = ["--host", dev.host, "--port", str(dev.port), "--ws-port", str(dev.ws_port)]
+    target = ["--host", dev.host, "--port", str(dev.port)]
     main(["ls", "-l", "/Books"] + target)
 ```
 
@@ -93,20 +93,31 @@ that can write to your device.
 - No `match` statements, no `X | Y` type unions evaluated at run time, no
   `dataclass(slots=True)`.
 
+### Keep it small
+
+The tool is nine commands: `find`, `info`, `ls`, `send`, `pull`, `rm`, `mv`,
+`mkdir` and `settings`. Its main user is an AI agent, then scripts, then
+people at a terminal. Anything that can be composed from those commands and
+ordinary tools belongs in [docs/recipes.md](docs/recipes.md), not in the
+code. Proposals for new commands will usually be declined; prefer deleting
+code to adding it.
+
 ### Behaviour that must not change by accident
 
+- **Never wait for input.** No command reads from standard input or asks a
+  question. Deleting needs `--yes`; overwriting needs `--overwrite`.
+- **`--json` is a public interface**, and so are the `error` codes and the
+  exit codes. Agents and scripts depend on them. Changing any of them needs a
+  changelog entry and a good reason. Human wording can change freely.
+- **Every failure carries a `hint`** that says what to do next, in a plain
+  sentence.
 - **One request at a time.** The reader's server is single-threaded. No
   threads or parallel requests in the client.
-- **Nothing is deleted or overwritten without an explicit request**, every
-  changing command supports `--dry-run`, and `--dry-run` sends read requests
-  only.
+- **`--dry-run` sends read requests only.**
 - **Writes are never retried automatically.** Only read requests are.
 - **Every network call has a timeout.**
-- **Exit codes and `--json` output are a public interface.** Scripts depend
-  on them. Changing either needs a changelog entry and a good reason. Human
-  wording can change freely.
-- Error messages are plain sentences that say what happened and what to do
-  next.
+- **Quiet and predictable output.** No colour, no progress line unless a
+  person is watching a terminal, and a stable order for listings.
 
 ### Tests
 
@@ -125,12 +136,8 @@ src/xpoint/
   cli.py           argument parsing, output, exit codes
   config.py        config file and device address resolution
   client.py        DeviceClient: every request the tool makes to the reader
-  ws.py            minimal WebSocket client for --via ws uploads
   discovery.py     UDP, mDNS and hotspot discovery
-  sync.py          sync planning and execution
-  firmware.py      release lookup, download, image verification
-  convert.py       text / Markdown / HTML to EPUB
-  errors.py        exception classes and their exit codes
+  errors.py        exception classes, error codes, hints and exit codes
 tests/
   mock_device.py   the simulated reader
   test_*.py        unit and end-to-end tests
@@ -138,7 +145,10 @@ docs/
   device-api.md    what the firmware's web server does, with source references
   architecture.md  module contracts, exit codes, JSON shapes
   how-it-works.md  short protocol overview
+  recipes.md       sync, backup, firmware and "send a page" built from the commands
   troubleshooting.md
+AGENTS.md          the guide an AI agent needs to use xpoint
+skills/xpoint/     the same guide as an installable agent skill
 ```
 
 `docs/device-api.md` is the reference for device behaviour, and
@@ -184,8 +194,9 @@ pushes to `main` directly, maintainers included.
 5. Continuous integration (`.github/workflows/ci.yml`) runs the test suite on
    Python 3.9, 3.11 and 3.13 for every push and pull request. A pull request
    is merged only when those checks pass and a maintainer has reviewed it.
-6. Update `README.md` when a command, flag, exit code or output changes, and
-   add a line under "Unreleased" in `CHANGELOG.md`.
+6. When a command, flag, exit code, error code or JSON field changes, update
+   `README.md`, `AGENTS.md` and `skills/xpoint/SKILL.md` in the same pull
+   request, and add a line under "Unreleased" in `CHANGELOG.md`.
 7. Do not add features the firmware cannot support. If the reader does not
    expose something (battery level, free space, remote firmware install), the
    tool says so and does not guess.
