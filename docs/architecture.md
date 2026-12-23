@@ -10,6 +10,10 @@ If something here turns out to be wrong or impossible, do not silently
 deviate: note it in the team log and tell the team lead, because other roles
 are coding against the same text.
 
+> **Read section 16 first.** It reduces the scope to nine small commands,
+> makes the CLI agent-first, and overrides anything earlier that conflicts
+> with it.
+
 ## 1. Ground rules
 
 - Python **3.9+**. Every module starts with `from __future__ import annotations`.
@@ -291,38 +295,7 @@ Implementation rules for core:
 
 ## 5. `ws.py`
 
-A deliberately tiny RFC 6455 client: enough for the upload protocol only.
-
-```python
-class WebSocketError(TransferError): ...
-
-class WebSocketClient:
-    def __init__(self, host: str, port: int, path: str = "/", *, timeout: float = 60.0) -> None
-        """Connects and performs the opening handshake (Sec-WebSocket-Version 13,
-        random 16-byte key, no subprotocol, no extensions). Verifies the 101
-        status and Sec-WebSocket-Accept. Raises DeviceUnreachableError if the TCP
-        connect fails, WebSocketError on a bad handshake."""
-    def send_text(self, text: str) -> None
-    def send_binary(self, data: bytes) -> None         # single masked frame, FIN set
-    def recv(self, timeout: Optional[float] = None) -> Optional[Tuple[int, bytes]]
-        """Next data message as (opcode, payload); opcode 1 = text, 2 = binary.
-        Answers ping with pong transparently, reassembles continuation frames.
-        Returns None if no complete message arrives within timeout (timeout=0 polls).
-        Raises WebSocketError if the peer closed or sent a close frame."""
-    def close(self) -> None                            # sends close frame, closes socket; idempotent
-
-def ws_upload(host: str, ws_port: int, fileobj: BinaryIO, size: int, name: str, remote_dir: str, *,
-              timeout: float = 60.0, chunk_size: int = 4096,
-              progress: Optional[ProgressCallback] = None) -> None
-```
-
-`ws_upload` sequence (API §6.2): reject names containing `:` with
-`InvalidPathError`; send `START:<name>:<size>:<remote_dir>`; wait for `READY`
-(or `DONE` when `size == 0`); send `chunk_size`-byte binary frames; after each
-frame poll `recv(timeout=0)` so an early `ERROR:` stops the upload; ignore
-`PROGRESS:`; after the last byte wait up to `timeout` for `DONE`; always
-`close()`. `ERROR:<msg>` → exception per §3. `DeviceClient.upload_file`
-calls this for `via="ws"`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 ## 6. `discovery.py`
 
@@ -365,64 +338,7 @@ the mock on `127.0.0.1` and keep real network traffic out of the test suite.
 
 ## 7. `firmware.py`
 
-The device cannot be told to install firmware (API §10). This module finds,
-downloads and checks an official image; `cli` uploads it to the SD card and
-prints the on-device steps.
-
-```python
-GITHUB_REPO = "crosspoint-reader/crosspoint-reader"
-GITHUB_API = "https://api.github.com"
-DOWNLOAD_PREFIX = "https://github.com/crosspoint-reader/crosspoint-reader/releases/download/"
-BOARDS = ("x3-x4", "sticky", "x4pro", "x4c", "papermono", "metalio_eink4",
-          "eego_a4", "picco", "onepage", "ws397")
-NO_SD_UPDATE_BOARDS = ("picco",)
-SD_FIRMWARE_PATH = "/firmware.bin"
-MIN_IMAGE_SIZE = 64 * 1024
-BOARD_TAG_PREFIX = b"CROSSPOINT-BOARD-V1:"
-
-@dataclass(frozen=True)
-class ReleaseAsset:
-    name: str; board: str; size: int; sha256: Optional[str]; url: str
-    def to_dict(self) -> Dict[str, Any]: ...
-@dataclass(frozen=True)
-class Release:
-    tag: str; name: str; published_at: str; prerelease: bool; assets: List[ReleaseAsset]
-    def asset_for(self, board: str) -> ReleaseAsset       # FirmwareError if the release has none
-    def to_dict(self) -> Dict[str, Any]: ...
-@dataclass(frozen=True)
-class ImageInfo:
-    path: str; size: int; sha256: str; board_tag: Optional[str]
-    appended_hash_ok: Optional[bool]     # None when the image has no appended hash
-    def to_dict(self) -> Dict[str, Any]: ...
-
-def board_for_device(device: Optional[str]) -> Optional[str]
-    """'X3'/'X4' -> 'x3-x4'. Otherwise lower-case, replace spaces and '-' with '_',
-    and return it only if it is in BOARDS; else None (caller must ask for --board)."""
-def board_tag_for(board: str) -> str                      # 'x3-x4' -> 'x4'; otherwise the board itself
-def fetch_release(tag: Optional[str] = None, *, timeout: float = 15.0,
-                  api_base: str = GITHUB_API) -> Release
-    """GET {api_base}/repos/{GITHUB_REPO}/releases/latest (or /releases/tags/<tag>).
-    Headers: Accept: application/vnd.github+json, User-Agent: xpoint/<version>.
-    No token, no personal data. Keeps only assets named crosspoint-<tag>-<board>.bin.
-    sha256 comes from the asset's 'digest' field ('sha256:<hex>') when present.
-    HTTP 403/429 -> FirmwareError mentioning GitHub's rate limit."""
-def download_asset(asset: ReleaseAsset, dest_dir: Union[str, os.PathLike], *, timeout: float = 30.0,
-                   progress: Optional[ProgressCallback] = None,
-                   allowed_prefix: str = DOWNLOAD_PREFIX) -> pathlib.Path
-    """Refuses URLs not starting with allowed_prefix. Streams to '<name>.part',
-    checks size and sha256 (when known), renames, returns the path. Any mismatch
-    removes the partial file and raises FirmwareError."""
-def verify_image(path: Union[str, os.PathLike], *, board: Optional[str] = None,
-                 sha256: Optional[str] = None) -> ImageInfo
-    """Raises FirmwareError unless: size >= MIN_IMAGE_SIZE; first byte is 0xE9;
-    sha256 matches when given; and, when board is given, the image contains
-    BOARD_TAG_PREFIX + board_tag_for(board) + b';'. An image with a tag for a
-    DIFFERENT board is always an error; an image with no tag is an error only
-    when board is given. appended_hash_ok is informational (byte 23 == 1 means
-    the last 32 bytes should equal sha256 of everything before them)."""
-def parse_version(text: str) -> Optional[Tuple[int, int, int]]      # leading 'v' allowed; '2.1.0-rc+abc' -> (2,1,0)
-def is_newer(candidate: str, current: str) -> Optional[bool]        # None if either cannot be parsed
-```
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 ## 8. `config.py` (address resolution)
 
@@ -478,49 +394,7 @@ def make_client(target: Target) -> DeviceClient
 
 ## 9. `sync.py` (one-way mirror, computer → device)
 
-The device exposes only names and sizes (no dates, no hashes; API §4), so
-"changed" means **different size**. Same-size edits are not detected; `--force`
-re-uploads everything. Names are compared case-insensitively (FAT).
-
-```python
-@dataclass(frozen=True)
-class SyncAction:
-    op: str            # "mkdir" | "upload" | "replace" | "delete_file" | "delete_dir" | "skip" | "conflict"
-    remote: str        # absolute remote path
-    local: Optional[str]
-    size: int
-    reason: str        # e.g. "new", "size differs", "not on computer", "hidden", "invalid name", "file/folder mismatch"
-    def to_dict(self) -> Dict[str, Any]: ...
-@dataclass
-class SyncResult:
-    done: List[SyncAction]; failed: List[Tuple[SyncAction, str]]; bytes_sent: int
-    def to_dict(self) -> Dict[str, Any]: ...
-
-def scan_local(root: pathlib.Path, *, excludes: Sequence[str] = ()) -> Dict[str, Tuple[pathlib.Path, bool, int]]
-    """relative POSIX path -> (path, is_dir, size). Does not follow symlinks (they are skipped).
-    excludes are fnmatch patterns tested against the relative path and the basename."""
-def scan_remote(client: DeviceClient, root: str) -> Dict[str, RemoteEntry]      # {} if root is missing
-def plan_sync(local: Mapping[str, Tuple[pathlib.Path, bool, int]], remote: Mapping[str, RemoteEntry], *,
-              remote_root: str, delete: bool = False, force: bool = False) -> List[SyncAction]
-def apply_plan(client: DeviceClient, plan: Sequence[SyncAction], *, via: str = "http",
-               on_action: Optional[Callable[[SyncAction, Optional[str]], None]] = None,
-               progress: Optional[ProgressCallback] = None) -> SyncResult
-```
-
-Planning rules:
-
-- Order of the plan: `mkdir` (shallowest first) → `upload` → `replace` →
-  `delete_file` → `delete_dir` (deepest first). `skip`/`conflict` entries are
-  informational and listed last.
-- Local items that are hidden (any component starts with `.`), protected, or
-  have a name the device cannot store → `skip`. They are never uploaded.
-- Local file vs remote folder of the same name (or the reverse) → `conflict`;
-  nothing is done to either, and the run ends with exit code 6.
-- Delete actions are only planned when `delete=True`, and only for items the
-  remote listing shows (hidden/protected items on the device are invisible
-  and therefore never deleted).
-- `apply_plan` continues after a failed action and records it; it never
-  deletes a folder whose contents failed to delete.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 ## 10. `cli.py`
 
@@ -686,11 +560,7 @@ JSON: `{"ok":…,"command":"mkdir","dry_run":bool,"created":[paths],"existing":[
 
 #### `xpoint sync [--delete] [--force] [--exclude PATTERN]… [--via {http,ws}] [--dry-run] [-y] LOCAL_DIR REMOTE_DIR`
 
-One-way mirror of LOCAL_DIR's *contents* into REMOTE_DIR (created if
-missing). See §9 for the rules. Without `--delete` nothing is removed from
-the device. Prints the plan summary (N to upload, N to replace, N to delete,
-N skipped) and, with `--dry-run`, every planned action.
-JSON: `{"ok":…,"command":"sync","dry_run":bool,"plan":[SyncAction…],"done":[…],"failed":[{action,error}],"bytes":N}`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 #### `xpoint settings list` / `get [KEY …]` / `set [--dry-run] KEY=VALUE [KEY=VALUE …]`
 
@@ -710,55 +580,23 @@ and for `set` also `"changed":[{key,old,new}],"dry_run":bool`.
 
 #### `xpoint firmware latest [--board BOARD] [--tag TAG]`
 
-Shows the newest official release (tag, date, assets, SHA-256). Needs
-internet, not the device. If a device address is configured or discoverable
-*and reachable*, also shows the installed version and whether the release is
-newer; an unreachable device is not an error here.
-JSON: `{"ok":true,"command":"firmware latest","release":{…},"device":{…}|null,"update_available":true|false|null}`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 #### `xpoint firmware download [--board BOARD] [--tag TAG] [--out DIR]`
 
-Downloads and verifies the image for BOARD into DIR (default: current
-directory). BOARD defaults to the connected device's model (`X3`/`X4` →
-`x3-x4`); if it cannot be determined, exit 2 asking for `--board` and listing
-`firmware.BOARDS`.
-JSON: `{"ok":true,"command":"firmware download","asset":{…},"image":{…}}`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 #### `xpoint firmware push [FILE] [--board BOARD] [--tag TAG] [--force] [--dry-run] [-y]`
 
-Places a verified image on the SD card as `/firmware.bin`
-(`firmware.SD_FIRMWARE_PATH`, replacing any file of that name) and prints the
-steps to finish **on the device**: *Settings → System → SD Card Firmware
-Update → choose `firmware.bin` → confirm; keep it charged and do not power
-off.* It cannot start the installation itself (API §10).
-
-- Without FILE: downloads the release image for the device's board to a
-  temporary folder first.
-- Always runs `verify_image` with the resolved board; a board mismatch is
-  exit 7 and nothing is uploaded.
-- Refuses (exit 2) when the board is in `NO_SD_UPDATE_BOARDS`, or when the
-  image is not newer than the installed version, unless `--force` (the
-  version of a local FILE is taken from its `crosspoint-<version>-…` name;
-  if unknown, proceed with a warning).
-- Asks for confirmation (rule 3). After upload, checks the remote size.
-JSON: `{"ok":true,"command":"firmware push","dry_run":bool,"image":{…},"remote":"/firmware.bin","next_steps":[…]}`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 #### `xpoint backup [--to DIR] [--path REMOTE_DIR] [--no-settings] [--dry-run]`
 
-Read-only on the device. Creates `DIR/crosspoint-backup-YYYYMMDD-HHMMSS/`
-(DIR defaults to the current directory; an existing target folder is exit 2)
-containing `sdcard/…` (recursive download of REMOTE_DIR, default `/`),
-`status.json`, `settings.json` (raw `GET /api/settings`, unless
-`--no-settings`) and `manifest.json` (`{"created","host","firmware","files":[{path,size}],"skipped":[{path,reason}]}`).
-Items the device refuses (hidden or protected files) are recorded as skipped,
-not failures; the summary says that hidden files, saved Wi-Fi/OPDS passwords
-and reading caches are not included.
-JSON: `{"ok":…,"command":"backup","dry_run":bool,"directory":…,"files":N,"bytes":N,"skipped":[…],"failed":[…]}`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 #### `xpoint convert [-o OUT.epub] [--title T] [--author A] [--language LANG] FILE`
 
-Local only; no device needed. See §11.
-JSON: `{"ok":true,"command":"convert","source":…,"output":…,"chapters":N}`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 ### 10.6 What was changed from the planned command list
 
@@ -776,44 +614,7 @@ JSON: `{"ok":true,"command":"convert","source":…,"output":…,"chapters":N}`.
 
 ## 11. `convert.py`
 
-```python
-SUPPORTED_SOURCE_SUFFIXES = (".txt", ".md", ".markdown", ".html", ".htm")
-
-def convert_to_epub(source: Union[str, os.PathLike], dest: Optional[Union[str, os.PathLike]] = None, *,
-                    title: Optional[str] = None, author: Optional[str] = None,
-                    language: str = "en") -> pathlib.Path
-    """dest defaults to source with suffix .epub. Refuses to overwrite an existing dest
-    (LocalPathError). Unsupported suffix or undecodable input -> ConversionError."""
-def text_to_chapters(text: str) -> List[Tuple[str, str]]          # [(title, xhtml_body)]
-def markdown_to_chapters(text: str) -> List[Tuple[str, str]]
-def html_to_chapters(text: str) -> List[Tuple[str, str]]
-def build_epub(dest: Union[str, os.PathLike], *, title: str, author: Optional[str],
-               chapters: Sequence[Tuple[str, str]], language: str = "en",
-               identifier: Optional[str] = None) -> pathlib.Path
-```
-
-Requirements:
-
-- Input decoded as UTF-8 (BOM tolerated), falling back to cp1252.
-- Text: blank-line-separated paragraphs, one chapter.
-- Markdown (deliberately minimal): `#`–`######` headings, paragraphs,
-  `*`/`_` emphasis and `**` strong, inline code, fenced code blocks,
-  unordered/ordered lists, block quotes, horizontal rules, `[text](url)`
-  links; a new chapter starts at each level-1 heading. Unsupported syntax is
-  kept as literal text. Everything is escaped with `html.escape`.
-- HTML: parsed with `html.parser`; `script`, `style`, `head` contents,
-  comments and event attributes are dropped; output is well-formed XHTML
-  limited to common block/inline tags; images are dropped (alt text kept);
-  a new chapter starts at each `h1`.
-- EPUB structure (valid EPUB 3 with an EPUB 2 NCX for older readers; the
-  firmware parses both nav and NCX): `mimetype` first and stored
-  uncompressed with no extra field; `META-INF/container.xml`;
-  `OEBPS/content.opf`; `OEBPS/nav.xhtml`; `OEBPS/toc.ncx`;
-  `OEBPS/chapter-NNN.xhtml`; a small `OEBPS/style.css`.
-- Deterministic output: fixed ZIP timestamps (1980-01-01) and an identifier
-  derived with `uuid.uuid5` from title, author and content, so the same
-  input always produces the same bytes.
-- Title defaults to the first heading, else the file stem.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 ## 12. Tests and `tests/mock_device.py`
 
@@ -966,3 +767,185 @@ they differ from the text above, this section wins.
 6. `firmware.download_asset` creates `dest_dir` if missing and replaces a
    same-named local file only after size and SHA-256 verification.
    `verify_image` also rejects an image carrying tags for more than one board.
+
+## 16. Scope change: small, agent-first CLI (2026-12-23)
+
+The owner reduced the scope. The main user is now an AI coding agent running
+`xpoint`; people and shell scripts are secondary. This section overrides
+everything above it.
+
+### 16.1 What remains
+
+Commands: `find`, `info`, `ls`, `send`, `pull`, `rm`, `mv`, `mkdir`,
+`settings list|get|set`. Their arguments and success JSON are as in §10.5
+except where 16.3–16.5 say otherwise.
+
+Modules under `src/xpoint/`: `__init__`, `errors`, `client`, `discovery`
+(core) and `cli`, `__main__`, `config` (cli). §4, §6 and §8 are unchanged
+except for the WebSocket removal in 16.8.
+
+### 16.2 What is removed
+
+| Removed | Was in |
+|---|---|
+| `sync` command, `sync.py` | §9, §10.5 |
+| `backup` command | §10.5 |
+| `convert` command, `send --epub`, `convert.py` | §10.5, §11 |
+| `firmware latest/download/push`, `firmware.py` | §7, §10.5 |
+| WebSocket upload: `ws.py`, `send --via`, `--ws-port` and everything in 16.8 | §4, §5, §6, §8, §10, §12 |
+| `FirmwareError`, `ConversionError`; exit codes 7 and 8 (retired, never reused) | §3, §10.2 |
+| `tests/test_sync.py`, `test_convert.py`, `test_firmware.py`, and any fake-GitHub test support | §12.2 |
+| Confirmation prompts (§10.4 rule 3) | §10.4 |
+| §15 item 6 and the `board_for_device()` half of item 4 | §15 |
+| The documentation list in §13 | replaced by 16.7 |
+
+No dead code: remove flags, helpers, exceptions and fixtures that only the
+removed features used. Nothing else is added in their place; the docs show
+recipes built from the nine commands and ordinary tools.
+
+### 16.3 No prompts, ever
+
+- No command reads from stdin or waits for input, on a terminal or not.
+- `rm` deletes only when `-y/--yes` is given. Without it (and without
+  `--dry-run`) it fails before any request that changes something, with exit
+  code 2 and error code `confirmation_required`. This applies to every `rm`,
+  recursive or not. `--yes` exists only on `rm`.
+- Overwriting needs its own explicit flag as before: `send --overwrite`,
+  `pull --overwrite`. `mv` never overwrites.
+- `--dry-run` stays on `send`, `pull`, `rm`, `mv`, `mkdir`, `settings set`
+  and makes only read requests.
+
+### 16.4 Output rules
+
+- **Success, `--json`:** exactly one JSON object and a newline on stdout:
+  `{"ok": true, "command": "<name>", …}` with the fields from §10.5.
+  `command` is one of `find`, `info`, `ls`, `send`, `pull`, `rm`, `mv`,
+  `mkdir`, `settings`.
+- **Failure, `--json`:** exactly one JSON object and a newline on **stdout**,
+  nothing on stderr (unless `-v`). This replaces the nested shape in §10.3:
+
+  ```json
+  {
+    "ok": false,
+    "command": "rm",
+    "error": "confirmation_required",
+    "message": "Refusing to delete 1 item without --yes.",
+    "hint": "Re-run with --yes, or use --dry-run to see what would be deleted.",
+    "exit_code": 2
+  }
+  ```
+
+  `error` is one of the strings in 16.5. `message` and `hint` are plain
+  sentences; `hint` is always present and never empty. `command` is `null`
+  when the failure happened before a subcommand was recognised. Multi-item
+  commands also include their partial result lists (`sent`, `pulled`,
+  `deleted`, `created`, `skipped`, `failed`, …); each `failed` entry is
+  `{…the item's path fields…, "error": "<code>", "message": "…"}`.
+- **Bad arguments in `--json` mode** (anything argparse rejects, when
+  `--json` appears anywhere in the arguments) produce the same failure
+  object with `"error": "usage"`, exit code 2, instead of argparse's usage
+  text.
+- **Human mode:** results on stdout; on failure two lines on stderr:
+  `error: <message>` and `hint: <hint>`.
+- **Quiet and predictable:** no colour, ever. A progress line is written (to
+  stderr) only when stdout and stderr are both terminals and neither
+  `--json` nor `--quiet` is set. Listings are sorted folders first, then
+  case-insensitively by name; result lists follow argument order, then
+  listing order. Consumers must not rely on JSON key order.
+- **Help:** `xpoint --help` is at most 24 lines of at most 80 columns and
+  names all nine commands. Each subcommand's `--help` ends with one line
+  starting `Example: `.
+
+### 16.5 Error codes and exit codes
+
+Exit codes 0–6 and 130 keep their §10.2 meanings.
+
+| `error` | Exit | Raised as | Default hint |
+|---|---|---|---|
+| `usage` | 2 | `UsageError`, argparse errors | Run `xpoint <command> --help`. |
+| `confirmation_required` | 2 | `UsageError` | Re-run with `--yes`, or use `--dry-run` first. |
+| `invalid_path` | 2 | `InvalidPathError` | Use an absolute SD-card path without `..`, hidden or reserved names. |
+| `local_path` | 2 | `LocalPathError` | Check the local path; use `--overwrite` to replace an existing file. |
+| `invalid_setting` | 2 | `UsageError` | Run `xpoint settings list` to see keys and allowed values. |
+| `device_not_found` | 3 | `DeviceNotFoundError` | Open File Transfer on the reader, or pass `--host`. |
+| `multiple_devices` | 3 | `DeviceNotFoundError` | Pass `--host` with one of the listed addresses. |
+| `device_unreachable` | 3 | `DeviceUnreachableError` | Wake the reader, open File Transfer, wait for an address, retry. |
+| `not_crosspoint` | 3 | `NotCrossPointError` | Check the address; the device must run CrossPoint firmware. |
+| `not_found` | 4 | `NotFoundError` | Check the path with `xpoint ls`. |
+| `already_exists` | 4 | `AlreadyExistsError` | Use `--overwrite` or `--skip-existing`, or choose another name. |
+| `protected_path` | 4 | `ProtectedPathError` | The reader does not allow changes to hidden or system items. |
+| `directory_not_empty` | 4 | `DirectoryNotEmptyError` | Use `rm -r`; if it still fails the folder holds hidden files. |
+| `setting_not_applied` | 4 | `DeviceError` | Re-read with `xpoint settings get`; the reader ignored the value. |
+| `device_error` | 4 | `DeviceError` (any other) | See `message` for what the reader reported. |
+| `transfer_failed` | 5 | `TransferError` | Retry; keep the reader awake and close to the access point. |
+| `partial_failure` | 6 | `PartialFailureError` | See `failed` for each item's error; re-run for those items. |
+| `internal_error` | 1 | any other exception | Re-run with `-v` and report the traceback. |
+| `interrupted` | 130 | `KeyboardInterrupt` | – (hint: "Interrupted; partial transfers were discarded.") |
+
+`settings get` with an unknown key is `invalid_setting` (exit 2), replacing
+the exit-4 rule in §10.5.
+
+Implementation contract (core, `errors.py`):
+
+```python
+class XPointError(Exception):
+    exit_code: int = 1
+    code: str = "internal_error"      # class default, one of the strings above
+    hint: str = "…"                   # class default hint from the table
+    def __init__(self, message: str, *, code: Optional[str] = None,
+                 hint: Optional[str] = None) -> None: ...
+        # instance values override the class defaults when given
+```
+
+Every subclass sets `code` and `hint` to its table row. `DeviceError` keeps
+its extra keyword arguments. The codes without their own class
+(`confirmation_required`, `invalid_setting`, `multiple_devices`,
+`setting_not_applied`) are produced by passing `code=` (and `hint=`) when
+raising. `cli` builds the failure object from `e.code`, `str(e)`, `e.hint`,
+`e.exit_code` only; it holds no table of its own.
+
+### 16.6 Tests
+
+§12.1 (the mock) is unchanged apart from 16.8. In §12.2 drop the three
+removed test files and `tests/test_ws.py`,
+and add to `tests/test_cli.py`:
+
+- no command reads stdin: run with `sys.stdin` replaced by an object whose
+  `read`/`readline` raise;
+- `rm` without `--yes` → exit 2, `confirmation_required`, no changing
+  request in `mock.requests`; with `--yes` it deletes; with `--dry-run` it
+  needs no `--yes`;
+- every code in 16.5 that can be triggered against the mock appears with its
+  exit code and a non-empty `hint`;
+- bad arguments with `--json` give the JSON `usage` object;
+- `--json` failures write nothing to stderr;
+- `xpoint --help` is ≤ 24 lines and ≤ 80 columns; each subcommand help
+  contains `Example: `;
+- the removed commands (`sync`, `backup`, `convert`, `firmware`) are
+  rejected as usage errors.
+
+### 16.7 Documentation (docs role)
+
+Replaces §13: a short `README.md`; `AGENTS.md` at the repository root
+(preconditions, the nine commands with JSON shapes, exit codes, the 16.5
+error codes, safety rules, recipes for sync, backup, firmware and sending a
+web page or note using other standard tools); `skills/xpoint/SKILL.md`;
+updated `CHANGELOG.md`, `CONTRIBUTING.md`, `docs/troubleshooting.md`. The
+firmware recipe relies on [device-api.md](device-api.md) §10, which stays.
+
+### 16.8 One upload path: no WebSocket client
+
+`POST /upload` (HTTP multipart, API §6.1) is the only upload path. The
+WebSocket protocol stays described in device-api.md §6.2 for reference
+only. Removed, with nothing in their place:
+
+| Where | Removed |
+|---|---|
+| core | `ws.py` (`WebSocketClient`, `ws_upload`, `WebSocketError`); `DEFAULT_WS_PORT`; the `ws_port` argument and attribute of `DeviceClient`; the `via` argument of `upload_file` and `upload_bytes`; `DiscoveredDevice.ws_port` (the port in the UDP reply is parsed and ignored); the WebSocket rows of the §3 mapping; the `ws_upload` part of §15 item 5 |
+| cli | `send --via`; the global `--ws-port`; `XPOINT_WS_PORT`; config key `ws_port`; `Config.ws_port`, `Target.ws_port` and the `ws_port` argument of `resolve_target`; `ws_port` in `find` JSON |
+| tests | `tests/test_ws.py`; `MockDevice(enable_ws=…)`, `MockDevice.ws_port`, the WebSocket server thread, `("WS", …)` request entries, §12.1 fidelity item 9; `--ws-port` in CLI tests. The mock's UDP reply keeps the literal `;81` suffix. |
+| docs | any mention of `--via`, `--ws-port` or WebSocket upload as a feature |
+
+A config file that still contains `ws_port` is not an error; the key is
+ignored.
+
