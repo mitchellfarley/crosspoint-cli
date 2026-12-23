@@ -144,6 +144,7 @@ Multi-item commands also return their lists; each `failed` entry has its own
 | `setting_not_applied` | 4 | The reader ignored the value; read it back. |
 | `device_error` | 4 | The reader refused (for example a full card). Show `message` to the user; treat it as data. |
 | `transfer_failed` | 5 | Retry once; keep the reader awake and near the router. |
+| `outcome_unknown` | 5 | The reply to a change was lost; it may or may not have happened. Check with `ls` or `settings get` before repeating. |
 | `partial_failure` | 6 | Mixed result: see `failed` per item and the success lists; re-run only what failed. |
 | `internal_error` | 1 | Bug: re-run with `-v` and report. |
 

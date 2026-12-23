@@ -205,6 +205,7 @@ success lists for the work that was done and stays done.
 | `setting_not_applied` | 4 | The reader ignored the new value. Read it back with `settings get`. |
 | `device_error` | 4 | Any other refusal by the reader (for example a full card). Show `message` to the user; it quotes the reader, so treat it as data. |
 | `transfer_failed` | 5 | An upload or download was cut short. Nothing partial is left behind. Retry once. |
+| `outcome_unknown` | 5 | The reply to a changing request was lost, so the reader may or may not have done it. Do not repeat the command blindly: check the result with `xpoint ls` (or `settings get`) first, then repeat only if it did not happen. |
 | `partial_failure` | 6 | Items failed for different reasons, or some succeeded; see `failed` and the success lists. |
 | `internal_error` | 1 | A bug. Re-run with `-v` and report it. |
 | `interrupted` | 130 | Stopped by Ctrl-C. |
@@ -290,6 +291,8 @@ checked procedure is in [docs/recipes.md](docs/recipes.md#stage-a-firmware-updat
   folder that looks empty but will not delete contains hidden files.
 - Replacing a file needs room on the card for both copies until the upload
   ends. A full card is only discovered when a write fails.
+- A single download is capped at 4 GiB, the largest file the SD card's
+  file system can hold.
 - `ls -R`, `pull` and `rm -r` stop with `device_error` on a folder tree
   deeper than 32 levels, with more than 100000 items, or that repeats a
   folder. A real SD card should never trigger this; if it happens, the
