@@ -919,13 +919,25 @@ def _cmd_rm(ctx: _Context) -> None:
     client = ctx.connect()
     plans: List[Tuple[List[str], List[str]]] = []      # (files, folders deepest first)
     seen: Set[str] = set()
+    found: List[Tuple[str, RemoteEntry]] = []
     for path in paths:
         try:
             _refuse_protected(path, "delete")
             entry = client.stat(path)
             if entry is None:
                 raise _missing(path)
-            if entry.path.lower() in seen:
+            found.append((path, entry))
+        except DeviceUnreachableError:
+            raise
+        except XPointError as exc:
+            _fail(path, exc)
+    # With -r a folder takes everything inside it, so an argument that lies
+    # inside another one is already covered and must not be planned twice.
+    whole = [e.path.lower() + "/" for _, e in found if e.is_dir and args.recursive]
+    for path, entry in found:
+        try:
+            if entry.path.lower() in seen or any(
+                    entry.path.lower().startswith(top) for top in whole):
                 continue
             seen.add(entry.path.lower())
             if not entry.is_dir:
@@ -1004,6 +1016,13 @@ def _cmd_mv(ctx: _Context) -> None:
     src_parent, src_name = split_remote(source.path)
 
     dst_entry = client.stat(dst)
+    into_folder = dst != "/" and args.dst.rstrip().endswith("/")   # "DST/" means a folder
+    if into_folder and dst_entry is None:
+        raise NotFoundError("Cannot move into %s/: that folder does not exist on the reader. "
+                            "Create it first with: xpoint mkdir -p %s" % (dst, dst))
+    if into_folder and not dst_entry.is_dir:
+        raise DeviceError("Cannot move into %s/: %s is a file, not a folder."
+                          % (dst, dst_entry.path))
     if dst_entry is not None and dst_entry.is_dir and dst_entry.path.lower() != source.path.lower():
         target_parent, target_name = dst_entry.path, src_name
     else:
