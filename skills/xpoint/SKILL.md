@@ -28,7 +28,8 @@ about to rely on it, and use `--dry-run` before the first real change.
 ## Rules
 
 1. Always pass `--json`. One JSON object is printed on standard output for
-   success and for failure. Check `ok`.
+   success and for failure. Parse standard output only and check `ok`; add
+   `--quiet` to silence the old-firmware warning on standard error.
 2. Run one `xpoint` command at a time. The reader serves one request at a
    time; never run commands in parallel.
 3. `xpoint` never prompts. `rm` needs `--yes`; `send` and `pull` need
