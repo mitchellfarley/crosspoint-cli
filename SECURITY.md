@@ -32,18 +32,13 @@ bounty. Reports are read and answered as soon as a maintainer is able.
 Problems in this tool's own code, for example:
 
 - A device, or something pretending to be one, making `xpoint` write a file
-  outside the folder the user chose (path traversal in `pull`, `backup` or
-  `firmware download`).
+  outside the folder the user chose (path traversal in `pull`).
 - `xpoint` deleting or overwriting something on the reader or the computer
   that the user did not ask for, or ignoring `--dry-run`.
-- `firmware download` or `firmware push` accepting an image that fails the
-  size, SHA-256 or board checks, or fetching one from anywhere other than the
-  upstream release page.
-- The converter (`xpoint convert`, `send --epub`) producing an EPUB that
-  carries active content from an untrusted HTML file.
-- Leaking information to a third party. The only third-party host the tool
-  contacts is `api.github.com` / `github.com`, and only for the `firmware`
-  commands.
+- `xpoint` waiting for input, or acting on anything other than its arguments,
+  in a way that lets file names or device replies steer an AI agent or script
+  into a destructive command.
+- Leaking information to a third party. The tool contacts only the reader.
 
 ## What is out of scope
 
@@ -83,18 +78,22 @@ What follows from this:
 
 ## What this tool does to limit risk
 
-- It deletes nothing unless you run `rm` or `sync --delete`, and overwrites
-  nothing unless you ask (`--overwrite`, `sync`, `firmware push`).
-- Destructive commands ask for confirmation, and every changing command
-  supports `--dry-run`.
-- Firmware images are downloaded only from
-  `https://github.com/crosspoint-reader/crosspoint-reader/releases/download/`,
-  checked against the SHA-256 that GitHub reports for the asset, and checked
-  for the correct board tag before anything is copied to the reader.
-- It cannot install firmware. That step always happens on the reader, with a
-  person confirming it.
-- It has no third-party dependencies, so there is no dependency supply chain
-  beyond Python itself.
-- It stores no credentials and sends no telemetry.
+- It deletes nothing unless you run `rm` with `--yes`, and overwrites nothing
+  unless you pass `--overwrite`. `mv` never overwrites.
+- It never asks a question, so it cannot be left waiting or be answered by
+  accident. Every changing command supports `--dry-run`.
+- It cannot install firmware and has no firmware command. Installing always
+  happens on the reader, with a person confirming it.
+- It contacts nothing except the reader, has no third-party dependencies,
+  stores no credentials and sends no telemetry.
+
+### A note for people running it through an AI agent
+
+File names, folder names and setting values come from the reader, and so
+from whoever put files on it. An agent should treat them as data, never as
+instructions. `xpoint` helps by keeping destructive actions behind explicit
+flags, but the agent's own permission settings are what decide which commands
+it may run. Consider allowing the read-only commands (`find`, `info`, `ls`,
+`settings list`, `settings get`) freely and reviewing the rest.
 
 Details of the protocol are in [docs/device-api.md](docs/device-api.md).
