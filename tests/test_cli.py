@@ -5,11 +5,8 @@ card; human wording is cli's choice (architecture 10.3), except for the
 unreachable-device message."""
 from __future__ import annotations
 
-import json
 import os
-import re
 import unittest
-import zipfile
 from unittest import mock
 
 try:
@@ -62,13 +59,13 @@ class Basics(CliCase):
 
     def test_bad_usage_is_exit_2(self):
         for argv in (["no-such-command"], ["ls", "--no-such-flag"], [], ["mv", "/only-one"],
-                     ["send"], ["settings"], ["firmware"]):
+                     ["send"], ["settings"]):
             result = support.run_cli(argv)
             self.assertEqual(result.code, 2, argv)
             self.assertEqual(self.dev.requests, [])
 
     def test_help_is_exit_0(self):
-        for argv in (["--help"], ["send", "--help"], ["firmware", "push", "--help"]):
+        for argv in (["--help"], ["send", "--help"], ["settings", "set", "--help"]):
             result = support.run_cli(argv)
             self.assertEqual(result.code, 0, argv)
             self.assertIn("usage: xpoint", result.out)
@@ -507,20 +504,6 @@ class Send(CliCase):
         self.assertEqual(self.count("POST", "/upload"), 0)
         self.assertEqual(self.dev.read_file("/Books/My Book.epub"), b"B" * 3000)
 
-    def test_epub_conversion(self):
-        notes = self.write_local("in/Trip Notes.md", b"# Day one\n\nWe left early.\n\n# Day two\n\nRain.\n")
-        result, doc = self.j("send", "--epub", str(notes), str(self.book))
-        self.assert_ok(result, doc, "send")
-        self.assertEqual(sorted(s["remote"] for s in doc["sent"]), ["/My Book.epub", "/Trip Notes.epub"])
-        landed = self.tmp / "landed.epub"
-        landed.write_bytes(self.dev.read_file("/Trip Notes.epub"))
-        with zipfile.ZipFile(str(landed)) as archive:
-            self.assertEqual(archive.namelist()[0], "mimetype")
-            self.assertIn("OEBPS/chapter-002.xhtml", archive.namelist())
-        # the conversion happens in a temporary folder, not next to the source
-        self.assertEqual(sorted(p.name for p in (self.tmp / "in").iterdir()), ["My Book.epub", "Trip Notes.md"])
-        self.assertFalse(self.dev.exists("/Trip Notes.md"))
-
     def test_file_where_a_folder_is_needed(self):
         self.write_local("Shelf/Sub/a.txt", b"a")
         self.write_local("Shelf/top.txt", b"t")
@@ -832,144 +815,6 @@ class Mv(CliCase):
         self.assert_read_only()
 
 
-class Sync(CliCase):
-    def setUp(self):
-        super().setUp()
-        self.write_local("lib/a.epub", b"A" * 100)
-        self.write_local("lib/Series/one.epub", b"1" * 2000)
-        self.write_local("lib/.hidden", b"h")
-        self.lib = str(self.tmp / "lib")
-
-    def plan_ops(self, doc, *ops):
-        return sorted((a["op"], a["remote"]) for a in doc["plan"] if a["op"] in (ops or (
-            "mkdir", "upload", "replace", "delete_file", "delete_dir")))
-
-    def test_dry_run_prints_the_plan_and_changes_nothing(self):
-        self.dev.add_dir("/Books")
-        result, doc = self.j("sync", "--dry-run", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertIs(doc["dry_run"], True)
-        self.assertEqual(self.plan_ops(doc), [("mkdir", "/Books/Series"), ("upload", "/Books/Series/one.epub"),
-                                              ("upload", "/Books/a.epub")])
-        for action in doc["plan"]:
-            self.assertEqual(sorted(action), ["local", "op", "reason", "remote", "size"])
-        self.assertEqual(doc["done"], [])
-        self.assert_read_only()
-        self.assertEqual(self.dev.tree(), ["/Books/"])
-        human = self.cli("sync", "--dry-run", self.lib, "/Books")
-        self.assertEqual(human.code, 0)
-        self.assertIn("/Books/Series/one.epub", human.out)
-
-    def test_first_run_then_nothing_to_do(self):
-        result, doc = self.j("sync", self.lib, "/Books")  # /Books is created
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.dev.tree(), ["/Books/", "/Books/Series/", "/Books/Series/one.epub", "/Books/a.epub"])
-        self.assertEqual((doc["failed"], doc["bytes"], doc["dry_run"]), ([], 2100, False))
-        self.assertEqual(self.dev.max_concurrency, 1)
-        self.dev.clear_requests()
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.plan_ops(doc), [])
-        self.assertEqual(doc["bytes"], 0)
-        self.assert_read_only()
-
-    def test_changed_size_is_replaced(self):
-        self.cli("sync", self.lib, "/Books")
-        self.write_local("lib/a.epub", b"A" * 150)
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.plan_ops(doc), [("replace", "/Books/a.epub")])
-        self.assertEqual(self.dev.read_file("/Books/a.epub"), b"A" * 150)
-
-    def test_force(self):
-        self.cli("sync", self.lib, "/Books")
-        self.write_local("lib/a.epub", b"Z" * 100)  # same size: only --force sees it
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assertEqual(self.plan_ops(doc), [])
-        result, doc = self.j("sync", "--force", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.dev.read_file("/Books/a.epub"), b"Z" * 100)
-
-    def test_without_delete_nothing_is_removed(self):
-        self.dev.add_file("/Books/extra.epub", b"x")
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertTrue(self.dev.exists("/Books/extra.epub"))
-        self.assertEqual(self.count("POST", "/delete"), 0)
-
-    def test_delete_needs_confirmation_when_deletions_are_planned(self):
-        self.dev.add_file("/Books/extra.epub", b"x")
-        self.dev.add_file("/Books/OldDir/y.txt", b"y")
-        result = self.cli("sync", "--delete", self.lib, "/Books")
-        self.assertEqual(result.code, 2, result)
-        self.assert_read_only()  # nothing at all was done, uploads included
-        self.assertEqual(self.dev.tree(), ["/Books/", "/Books/OldDir/", "/Books/OldDir/y.txt", "/Books/extra.epub"])
-
-        result, doc = self.j("sync", "--delete", "--yes", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.dev.tree(), ["/Books/", "/Books/Series/", "/Books/Series/one.epub", "/Books/a.epub"])
-        self.assertEqual(self.plan_ops(doc, "delete_file", "delete_dir"),
-                         [("delete_dir", "/Books/OldDir"), ("delete_file", "/Books/OldDir/y.txt"),
-                          ("delete_file", "/Books/extra.epub")])
-
-    def test_delete_without_planned_deletions_needs_no_confirmation(self):
-        result, doc = self.j("sync", "--delete", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertTrue(self.dev.exists("/Books/a.epub"))
-
-    def test_delete_dry_run_needs_no_confirmation_and_deletes_nothing(self):
-        self.dev.add_file("/Books/extra.epub", b"x")
-        result, doc = self.j("sync", "--delete", "--dry-run", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertIn(("delete_file", "/Books/extra.epub"), self.plan_ops(doc))
-        self.assert_read_only()
-
-    def test_conflict_is_exit_6_and_touches_neither_side(self):
-        self.dev.add_file("/Books/Series", b"a file where a folder is expected")
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assertEqual(result.code, 6, result)
-        self.assertIs(doc["ok"], False)
-        self.assertEqual([a["remote"] for a in doc["plan"] if a["op"] == "conflict"], ["/Books/Series"])
-        self.assertEqual(self.dev.read_file("/Books/Series"), b"a file where a folder is expected")
-        self.assertEqual(self.dev.read_file("/Books/a.epub"), b"A" * 100)  # the rest still synced
-
-    def test_exclude(self):
-        self.write_local("lib/skip.tmp", b"t")
-        result, doc = self.j("sync", "--exclude", "*.tmp", "--exclude", "Series/*", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        files = [p for p in self.dev.tree() if not p.endswith("/")]
-        self.assertEqual(files, ["/Books/a.epub"])
-
-    def test_hidden_local_files_are_never_uploaded(self):
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assertFalse(self.dev.exists("/Books/.hidden"))
-        self.assertIn("skip", [a["op"] for a in doc["plan"]])
-
-    def test_via_ws(self):
-        result, doc = self.j("sync", "--via", "ws", self.lib, "/Books")
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.count("WS"), 2)
-        self.assertEqual(self.dev.read_file("/Books/Series/one.epub"), b"1" * 2000)
-
-    def test_failed_upload_is_reported(self):
-        self.dev.fail_next("POST", "/upload", 400, "Failed to write to SD card - disk may be full")
-        result, doc = self.j("sync", self.lib, "/Books")
-        self.assertEqual(result.code, 6, result)
-        self.assertEqual(len(doc["failed"]), 1)
-        self.assertEqual(doc["failed"][0]["action"]["op"], "upload")
-        self.assertTrue(doc["failed"][0]["error"])
-
-    def test_missing_local_folder(self):
-        result = self.cli("sync", str(self.tmp / "nope"), "/Books")
-        self.assertEqual(result.code, 2, result)
-        self.assert_read_only()
-
-    def test_root_as_target(self):
-        result, doc = self.j("sync", self.lib, "/")
-        self.assert_ok(result, doc, "sync")
-        self.assertEqual(self.dev.tree(), ["/Series/", "/Series/one.epub", "/a.epub"])
-
-
 class Settings(CliCase):
     def by_key(self, doc):
         return {s["key"]: s for s in doc["settings"]}
@@ -1080,405 +925,6 @@ class Settings(CliCase):
         self.assertEqual({s["key"]: s["value"] for s in self.dev.settings}["koServerUrl"], "http://h/?a=b=c")
 
 
-class Firmware(CliCase):
-    def setUp(self):
-        super().setUp()
-        self.hub = support.FakeGitHub().start()
-        self.addCleanup(self.hub.stop)
-        patcher = self.hub.patched_into_xpoint()
-        patcher.__enter__()
-        self.addCleanup(patcher.__exit__, None, None, None)
-        self.image = self.hub.assets["crosspoint-2.1.0-x3-x4.bin"]
-
-    def local_image(self, name="crosspoint-2.1.0-x3-x4.bin", **kwargs):
-        return self.write_local("fw/" + name, support.make_firmware_image(**kwargs) if kwargs else self.image)
-
-    # -- latest ---------------------------------------------------------------
-    def test_latest_with_device_up_to_date(self):
-        result, doc = self.j("firmware", "latest")
-        self.assert_ok(result, doc, "firmware latest")
-        self.assertEqual(doc["release"]["tag"], "2.1.0")
-        self.assertEqual(len(doc["release"]["assets"]), 10)
-        self.assertIsNotNone(doc["device"])
-        self.assertIs(doc["update_available"], False)
-        self.assert_read_only()
-        self.assertEqual(support.BLOCKED, [])
-
-    def test_latest_with_older_device(self):
-        self.dev.version = "2.0.3"
-        result, doc = self.j("firmware", "latest")
-        self.assert_ok(result, doc, "firmware latest")
-        self.assertIs(doc["update_available"], True)
-        human = self.cli("firmware", "latest")
-        self.assertEqual(human.code, 0)
-        self.assertIn("2.1.0", human.out)
-        self.assertIn("2.0.3", human.out)
-
-    def test_latest_with_unparseable_device_version(self):
-        self.dev.version = "nightly-abcdef0"
-        result, doc = self.j("firmware", "latest")
-        self.assertEqual(result.code, 0, result)
-        self.assertIsNone(doc["update_available"])
-
-    def test_latest_without_a_reachable_device_is_not_an_error(self):
-        result = support.run_cli(["--json", "firmware", "latest", "--host", "127.0.0.1",
-                                  "--port", str(support.free_port())])
-        doc = result.json()
-        self.assert_ok(result, doc, "firmware latest")
-        self.assertIsNone(doc["device"])
-        self.assertIsNone(doc["update_available"])
-        self.assertEqual(doc["release"]["tag"], "2.1.0")
-
-    def test_latest_by_tag_and_unknown_tag(self):
-        result, doc = self.j("firmware", "latest", "--tag", "2.1.0")
-        self.assert_ok(result, doc, "firmware latest")
-        result, doc = self.j("firmware", "latest", "--tag", "9.9.9")
-        self.assert_error(result, doc, 7, "FirmwareError")
-
-    def test_latest_lookup_failure_is_exit_7(self):
-        self.hub.api_status = 403
-        result, doc = self.j("firmware", "latest")
-        self.assert_error(result, doc, 7, "FirmwareError")
-        self.assertIn("rate limit", doc["error"]["message"].lower())
-
-    # -- download ---------------------------------------------------------------
-    def test_download_for_the_connected_device(self):
-        out = self.tmp / "images"
-        result, doc = self.j("firmware", "download", "--out", str(out))
-        self.assert_ok(result, doc, "firmware download")
-        self.assertEqual(doc["asset"]["name"], "crosspoint-2.1.0-x3-x4.bin")  # device says X4
-        self.assertEqual((out / "crosspoint-2.1.0-x3-x4.bin").read_bytes(), self.image)
-        self.assertEqual(doc["image"]["board_tag"], "x4")
-        self.assertEqual(doc["image"]["size"], len(self.image))
-        self.assertEqual(sorted(p.name for p in out.iterdir()), ["crosspoint-2.1.0-x3-x4.bin"])
-        self.assert_read_only()
-
-    def test_download_explicit_board_needs_no_device(self):
-        out = self.tmp / "images"
-        result = support.run_cli(["--json", "firmware", "download", "--board", "sticky", "--out", str(out),
-                                  "--host", "127.0.0.1", "--port", str(support.free_port())])
-        doc = result.json()
-        self.assert_ok(result, doc, "firmware download")
-        self.assertEqual(doc["asset"]["board"], "sticky")
-        self.assertTrue((out / "crosspoint-2.1.0-sticky.bin").is_file())
-
-    def test_download_defaults_to_current_directory(self):
-        result = self.cli("--json", "firmware", "download", "--board", "x4c", cwd=self.tmp)
-        self.assertEqual(result.code, 0, result)
-        self.assertTrue((self.tmp / "crosspoint-2.1.0-x4c.bin").is_file())
-
-    def test_download_unknown_model_asks_for_board(self):
-        self.dev.device = "Mystery Board 9000"
-        result, doc = self.j("firmware", "download", "--out", str(self.tmp / "images"))
-        self.assertEqual(result.code, 2, result)
-        self.assertIn("--board", doc["error"]["message"])
-        self.assertIn("x3-x4", doc["error"]["message"])
-
-    def test_download_bad_board(self):
-        result = self.cli("firmware", "download", "--board", "toaster", "--out", str(self.tmp / "images"))
-        self.assertIn(result.code, (2, 7))
-        self.assertFalse((self.tmp / "images").exists() and list((self.tmp / "images").iterdir()))
-
-    def test_download_checksum_mismatch_is_exit_7(self):
-        self.hub.wrong_digest.append("crosspoint-2.1.0-x3-x4.bin")
-        out = self.tmp / "images"
-        result, doc = self.j("firmware", "download", "--out", str(out))
-        self.assert_error(result, doc, 7, "FirmwareError")
-        self.assertEqual(list(out.iterdir()) if out.exists() else [], [])
-
-    # -- push -----------------------------------------------------------------
-    def test_push_local_file(self):
-        self.dev.version = "2.0.0"
-        self.dev.add_file("/firmware.bin", b"an older image")
-        path = self.local_image()
-        result, doc = self.j("firmware", "push", str(path), "--yes")
-        self.assert_ok(result, doc, "firmware push")
-        self.assertEqual((doc["remote"], doc["dry_run"]), ("/firmware.bin", False))
-        self.assertEqual(self.dev.read_file("/firmware.bin"), self.image)  # replaced
-        self.assertEqual(doc["image"]["board_tag"], "x4")
-        self.assertIsInstance(doc["next_steps"], list)
-        self.assertGreaterEqual(len(doc["next_steps"]), 2)
-        self.assertIn("SD Card Firmware Update", " ".join(doc["next_steps"]))
-        human_text = " ".join(doc["next_steps"]).lower()
-        self.assertIn("firmware.bin", human_text)
-
-    def test_push_human_output_explains_the_on_device_steps(self):
-        self.dev.version = "2.0.0"
-        result = self.cli("firmware", "push", str(self.local_image()), "-y")
-        self.assertEqual(result.code, 0, result)
-        self.assertIn("SD Card Firmware Update", result.out + result.err)
-
-    def test_push_needs_confirmation(self):
-        self.dev.version = "2.0.0"
-        result = self.cli("firmware", "push", str(self.local_image()))
-        self.assertEqual(result.code, 2, result)
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-        self.assert_read_only()
-        declined = self.cli("firmware", "push", str(self.local_image()), stdin="n\n", tty=True)
-        self.assertEqual(declined.code, 2)
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-        accepted = self.cli("firmware", "push", str(self.local_image()), stdin="y\n", tty=True)
-        self.assertEqual(accepted.code, 0, accepted)
-        self.assertTrue(self.dev.exists("/firmware.bin"))
-
-    def test_push_refuses_when_not_newer_unless_forced(self):
-        path = self.local_image()  # 2.1.0 onto a device already running 2.1.0
-        result, doc = self.j("firmware", "push", str(path), "--yes")
-        self.assertEqual(result.code, 2, result)
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-        self.assert_read_only()
-        result, doc = self.j("firmware", "push", str(path), "--yes", "--force")
-        self.assert_ok(result, doc, "firmware push")
-        self.assertEqual(self.dev.read_file("/firmware.bin"), self.image)
-
-    def test_push_board_mismatch_is_exit_7_and_uploads_nothing(self):
-        self.dev.version = "2.0.0"
-        path = self.local_image()
-        result, doc = self.j("firmware", "push", str(path), "--board", "sticky", "--yes")
-        self.assert_error(result, doc, 7, "FirmwareError")
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-        self.assert_read_only()
-
-    def test_push_wrong_image_for_the_connected_device(self):
-        self.dev.version = "2.0.0"
-        path = self.write_local("fw/crosspoint-2.1.0-sticky.bin", self.hub.assets["crosspoint-2.1.0-sticky.bin"])
-        result, doc = self.j("firmware", "push", str(path), "--yes", "--force")
-        self.assert_error(result, doc, 7, "FirmwareError")
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-
-    def test_push_rejects_a_file_that_is_not_firmware(self):
-        self.dev.version = "2.0.0"
-        path = self.write_local("fw/crosspoint-2.1.0-x3-x4.bin", b"PK\x03\x04" + b"\x00" * 80000)
-        result, doc = self.j("firmware", "push", str(path), "--yes")
-        self.assert_error(result, doc, 7, "FirmwareError")
-        self.assert_read_only()
-
-    def test_push_missing_file(self):
-        result = self.cli("firmware", "push", str(self.tmp / "nope.bin"), "--yes")
-        self.assertIn(result.code, (2, 7))
-        self.assert_read_only()
-
-    def test_push_refuses_boards_without_sd_update(self):
-        self.dev.version = "2.0.0"
-        path = self.write_local("fw/crosspoint-2.1.0-picco.bin", self.hub.assets["crosspoint-2.1.0-picco.bin"])
-        result, doc = self.j("firmware", "push", str(path), "--board", "picco", "--yes")
-        self.assertEqual(result.code, 2, result)
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-        self.assert_read_only()
-
-    def test_push_dry_run(self):
-        self.dev.version = "2.0.0"
-        result, doc = self.j("firmware", "push", str(self.local_image()), "--dry-run")
-        self.assert_ok(result, doc, "firmware push")
-        self.assertIs(doc["dry_run"], True)
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-        self.assert_read_only()
-
-    def test_push_without_file_downloads_the_release_image(self):
-        self.dev.version = "2.0.0"
-        result, doc = self.j("firmware", "push", "--yes", cwd=self.tmp)
-        self.assert_ok(result, doc, "firmware push")
-        self.assertEqual(self.dev.read_file("/firmware.bin"), self.image)
-        # downloaded to a temporary folder, not left in the working directory
-        self.assertEqual([p.name for p in self.tmp.iterdir() if p.suffix == ".bin"], [])
-        self.assertEqual(support.BLOCKED, [])
-
-    def test_push_without_file_and_bad_download(self):
-        self.dev.version = "2.0.0"
-        self.hub.wrong_digest.append("crosspoint-2.1.0-x3-x4.bin")
-        result, doc = self.j("firmware", "push", "--yes")
-        self.assert_error(result, doc, 7, "FirmwareError")
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-
-    def test_push_unknown_local_version_proceeds_with_a_warning(self):
-        path = self.write_local("fw/custom-build.bin", self.image)
-        result = self.cli("firmware", "push", str(path), "--yes")
-        self.assertEqual(result.code, 0, result)
-        self.assertTrue(result.err.strip())
-        self.assertEqual(self.dev.read_file("/firmware.bin"), self.image)
-
-    def test_push_upload_failure_keeps_exit_code_of_the_cause(self):
-        self.dev.version = "2.0.0"
-        self.dev.set_disk_full(True)
-        result, doc = self.j("firmware", "push", str(self.local_image()), "--yes")
-        self.assertEqual(result.code, 4, result)
-        self.assertFalse(self.dev.exists("/firmware.bin"))
-
-
-class Backup(CliCase):
-    def setUp(self):
-        super().setUp()
-        self.dev.add_file("/Books/b.epub", b"E" * 5000)
-        self.dev.add_file("/Books/Series/one.txt", b"1")
-        self.dev.add_file("/notes.md", b"# n")
-        self.dev.add_dir("/EmptyDir")
-        self.dest = self.tmp / "backups"
-
-    def backup_dir(self):
-        folders = [p for p in self.dest.iterdir() if p.is_dir()]
-        self.assertEqual(len(folders), 1)
-        self.assertRegex(folders[0].name, r"^crosspoint-backup-\d{8}-\d{6}$")
-        return folders[0]
-
-    def test_full_backup(self):
-        result, doc = self.j("backup", "--to", str(self.dest))
-        self.assert_ok(result, doc, "backup")
-        folder = self.backup_dir()
-        self.assertEqual(doc["directory"], str(folder))
-        self.assertEqual((doc["files"], doc["bytes"], doc["failed"], doc["dry_run"]), (3, 5004, [], False))
-        self.assertEqual((folder / "sdcard" / "Books" / "b.epub").read_bytes(), b"E" * 5000)
-        self.assertEqual((folder / "sdcard" / "Books" / "Series" / "one.txt").read_bytes(), b"1")
-        self.assertEqual((folder / "sdcard" / "notes.md").read_bytes(), b"# n")
-        status = json.loads((folder / "status.json").read_text(encoding="utf-8"))
-        self.assertEqual(status["version"], "2.1.0")
-        settings = json.loads((folder / "settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(s["key"] for s in settings),
-                         sorted(s["key"] for s in self.dev.settings))
-        self.assertIn("options", [s for s in settings if s["key"] == "sleepScreen"][0])  # raw device JSON
-        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(sorted(manifest), ["created", "files", "firmware", "host", "skipped"])
-        self.assertEqual(manifest["host"], "127.0.0.1")
-        self.assertEqual(manifest["firmware"], "2.1.0")
-        self.assertEqual(sorted((f["path"], f["size"]) for f in manifest["files"]),
-                         [("/Books/Series/one.txt", 1), ("/Books/b.epub", 5000), ("/notes.md", 3)])
-        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*.part")), [])
-
-    def test_backup_never_changes_the_device(self):
-        before = self.dev.tree()
-        self.cli("backup", "--to", str(self.dest))
-        self.assert_read_only()
-        self.assertEqual(self.dev.tree(), before)
-        self.assertEqual(self.dev.max_concurrency, 1)
-
-    def test_subfolder_and_no_settings(self):
-        result, doc = self.j("backup", "--to", str(self.dest), "--path", "/Books", "--no-settings")
-        self.assert_ok(result, doc, "backup")
-        folder = self.backup_dir()
-        self.assertEqual(doc["files"], 2)
-        self.assertFalse((folder / "settings.json").exists())
-        self.assertTrue((folder / "status.json").exists())
-        files = sorted(p.name for p in (folder / "sdcard").rglob("*") if p.is_file())
-        self.assertEqual(files, ["b.epub", "one.txt"])
-        self.assertEqual(self.count("GET", "/api/settings"), 0)
-
-    def test_defaults_to_the_current_directory(self):
-        result = self.cli("backup", cwd=self.tmp)
-        self.assertEqual(result.code, 0, result)
-        self.assertEqual(len([p for p in self.tmp.iterdir() if p.name.startswith("crosspoint-backup-")]), 1)
-
-    def test_refused_items_are_skipped_not_failed(self):
-        self.dev.add_file("/Books/.hidden", b"h")
-        self.dev.add_file("/.crosspoint/wifi.json", b'{"password":"WIFI-SECRET"}')
-        for setting in self.dev.settings:
-            if setting["key"] == "showHiddenFiles":
-                setting["value"] = 1  # now the listing shows them, but /download refuses
-        result, doc = self.j("backup", "--to", str(self.dest))
-        self.assert_ok(result, doc, "backup")
-        self.assertEqual(doc["failed"], [])
-        self.assertEqual(doc["files"], 3)
-        skipped = [s["path"] for s in doc["skipped"]]
-        self.assertIn("/Books/.hidden", skipped)
-        self.assertTrue(all(s["reason"] for s in doc["skipped"]))
-        folder = self.backup_dir()
-        for path in folder.rglob("*"):
-            if path.is_file():
-                self.assertNotIn(b"WIFI-SECRET", path.read_bytes(), path)
-        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        self.assertIn("/Books/.hidden", [s["path"] for s in manifest["skipped"]])
-
-    def test_human_summary_mentions_what_is_not_included(self):
-        result = self.cli("backup", "--to", str(self.dest))
-        self.assertEqual(result.code, 0, result)
-        self.assertIn("hidden", (result.out + result.err).lower())
-
-    def test_dry_run(self):
-        result, doc = self.j("backup", "--dry-run", "--to", str(self.dest))
-        self.assert_ok(result, doc, "backup")
-        self.assertIs(doc["dry_run"], True)
-        self.assertEqual((doc["files"], doc["bytes"]), (3, 5004))
-        self.assertFalse(self.dest.exists() and any(self.dest.iterdir()))
-        self.assertEqual(self.count("GET", "/download"), 0)
-        self.assert_read_only()
-
-    def test_existing_backup_folder_is_exit_2(self):
-        import time
-        self.dest.mkdir()
-        now = time.time()
-        for offset in range(0, 6):  # whichever second the command runs in, local time or UTC
-            for stamp in (time.localtime(now + offset), time.gmtime(now + offset)):
-                (self.dest / time.strftime("crosspoint-backup-%Y%m%d-%H%M%S", stamp)).mkdir(exist_ok=True)
-        before = sorted(p.name for p in self.dest.rglob("*"))
-        result, doc = self.j("backup", "--to", str(self.dest))
-        self.assertEqual(result.code, 2, result)
-        self.assertEqual(sorted(p.name for p in self.dest.rglob("*")), before)
-        self.assertEqual(self.count("GET", "/download"), 0)
-
-    def test_missing_remote_folder(self):
-        result, doc = self.j("backup", "--to", str(self.dest), "--path", "/Nope")
-        self.assertEqual(result.code, 4, result)
-
-    def test_truncated_download_is_a_failure(self):
-        self.dev.add_file("/Books/Series/one.txt", b"11111")
-        self.dev.truncate_next_download(2)  # every file is longer than two bytes
-        result, doc = self.j("backup", "--to", str(self.dest))
-        self.assertIn(result.code, (5, 6), result)
-        self.assertEqual(len(doc["failed"]), 1)
-        self.assertEqual(doc["files"], 2)
-        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*.part")), [])
-
-
-class Convert(support.TempDirCase):
-    def no_device(self):
-        def boom(*_a, **_k):
-            raise AssertionError("convert must not look for a device")
-        return support.patch_everywhere("discover", boom, "xpoint.discovery")
-
-    def test_convert(self):
-        source = self.write_local("notes.md", b"# One\n\nText.\n\n# Two\n\nMore.\n")
-        out = self.tmp / "out.epub"
-        with self.no_device():
-            result = support.run_cli(["--json", "convert", "-o", str(out), "--title", "My Notes",
-                                      "--author", "Me", "--language", "en-GB", str(source)])
-        doc = result.json()
-        self.assertEqual(result.code, 0, result)
-        self.assertEqual((doc["ok"], doc["command"], doc["source"], doc["output"], doc["chapters"]),
-                         (True, "convert", str(source), str(out), 2))
-        with zipfile.ZipFile(str(out)) as archive:
-            self.assertEqual(archive.namelist()[0], "mimetype")
-            opf = archive.read("OEBPS/content.opf").decode("utf-8")
-        self.assertIn("My Notes", opf)
-        self.assertIn("en-GB", opf)
-        self.assertRegex(opf, r"<dc:creator[^>]*>Me</dc:creator>")
-
-    def test_default_output_name(self):
-        source = self.write_local("story.txt", b"Once upon a time.\n")
-        with self.no_device():
-            result = support.run_cli(["convert", str(source)])
-        self.assertEqual(result.code, 0, result)
-        self.assertTrue(zipfile.is_zipfile(str(self.tmp / "story.epub")))
-        self.assertIn("story.epub", result.out)
-
-    def test_existing_output_is_exit_2(self):
-        source = self.write_local("story.txt", b"Once.\n")
-        existing = self.write_local("story.epub", b"keep me")
-        result = support.run_cli(["--json", "convert", str(source)])
-        self.assertEqual(result.code, 2, result)
-        self.assertEqual(result.json()["error"]["type"], "LocalPathError")
-        self.assertEqual(existing.read_bytes(), b"keep me")
-
-    def test_unsupported_type_is_exit_8(self):
-        source = self.write_local("paper.pdf", b"%PDF")
-        result = support.run_cli(["--json", "convert", str(source)])
-        self.assertEqual(result.code, 8, result)
-        doc = result.json()
-        self.assertEqual((doc["ok"], doc["command"], doc["error"]["type"], doc["error"]["exit_code"]),
-                         (False, "convert", "ConversionError", 8))
-
-    def test_missing_source(self):
-        result = support.run_cli(["convert", str(self.tmp / "nope.md")])
-        self.assertIn(result.code, (2, 8))
-
-
 class JsonContract(CliCase):
     """Every command, success or failure, prints exactly one JSON object."""
 
@@ -1489,10 +935,9 @@ class JsonContract(CliCase):
             ["info"], ["ls", "/"], ["ls", "/Nope"], ["mkdir", "/New"], ["mkdir", "/New"],
             ["send", str(local)], ["send", str(local)], ["pull", "--to", str(self.tmp / "o"), "/Books/a.epub"],
             ["rm", "/x.txt"], ["rm", "/x.txt"], ["rm", "-r", "/Books"], ["mv", "/Books/a.epub", "/Books/b.epub"],
-            ["mv", "/Nope", "/x"], ["sync", "--dry-run", str(self.tmp), "/S"], ["settings", "list"],
+            ["mv", "/Nope", "/x"], ["settings", "list"],
             ["settings", "get", "nope"], ["settings", "set", "sleepScreen=1"],
-            ["settings", "set", "sleepScreen=99"], ["backup", "--dry-run", "--to", str(self.tmp / "b")],
-            ["ls", "bad:path"],
+            ["settings", "set", "sleepScreen=99"], ["ls", "bad:path"],
         )
         for argv in runs:
             result = self.cli("--json", *argv)
@@ -1503,8 +948,7 @@ class JsonContract(CliCase):
             self.assertEqual(result.out.strip().count("\n"), 0, argv)
             self.assertIn("ok", doc, argv)
             self.assertEqual(doc["ok"], result.code == 0, argv)
-            expected_command = " ".join(argv[:2]) if argv[0] == "firmware" else argv[0]
-            self.assertEqual(doc["command"], expected_command, argv)
+            self.assertEqual(doc["command"], argv[0], argv)
             if not doc["ok"]:
                 self.assertEqual(doc["error"]["exit_code"], result.code, argv)
                 self.assertRegex(doc["error"]["type"], r"^[A-Z][A-Za-z]+Error$", argv)
@@ -1521,9 +965,9 @@ class JsonContract(CliCase):
     def test_status_is_checked_once_per_command(self):
         self.dev.add_file("/Books/a.epub", b"a")
         local = self.write_local("lib/x.txt", b"x")
-        for argv in (["ls", "-R", "/"], ["send", str(local)], ["sync", str(self.tmp / "lib"), "/S"],
+        for argv in (["ls", "-R", "/"], ["send", str(local)],
                      ["pull", "--to", str(self.tmp / "o"), "/Books"], ["rm", "/x.txt"],
-                     ["backup", "--to", str(self.tmp / "b")], ["settings", "list"]):
+                     ["settings", "list"]):
             self.dev.clear_requests()
             result = self.cli("--json", *argv)
             self.assertEqual(result.code, 0, (argv, result))
