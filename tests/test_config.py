@@ -16,8 +16,8 @@ from xpoint.config import Config, Target
 from xpoint.discovery import DiscoveredDevice
 
 
-def found(host, hostname="CrossPoint-Reader-AABBCCDDEEFF", ws_port=81):
-    return DiscoveredDevice(host=host, hostname=hostname, ws_port=ws_port, source="udp", status=None)
+def found(host, hostname="CrossPoint-Reader-AABBCCDDEEFF"):
+    return DiscoveredDevice(host=host, hostname=hostname, source="udp", status=None)
 
 
 class ParseHost(unittest.TestCase):
@@ -69,12 +69,19 @@ class ConfigFile(support.TempDirCase):
 
     def test_missing_file_is_not_an_error(self):
         self.assertEqual(config.load_config(self.tmp / "nope.ini"), Config())
-        self.assertEqual(Config(), Config(host=None, port=None, ws_port=None, timeout=None))
+        self.assertEqual(Config(), Config(host=None, port=None, timeout=None))
 
     def test_full_file(self):
-        path = self.write("[device]\nhost = 192.168.1.50\nport = 8080\nws_port = 8181\ntimeout = 4.5\n")
-        self.assertEqual(config.load_config(path),
-                         Config(host="192.168.1.50", port=8080, ws_port=8181, timeout=4.5))
+        path = self.write("[device]\nhost = 192.168.1.50\nport = 8080\ntimeout = 4.5\n")
+        self.assertEqual(config.load_config(path), Config(host="192.168.1.50", port=8080, timeout=4.5))
+
+    def test_leftover_ws_port_key_is_ignored(self):
+        """Architecture section 16.8: an old config file is not an error."""
+        for value in ("8181", "1.5", "nonsense", ""):
+            path = self.write("[device]\nhost = 192.168.1.50\nws_port = %s\n" % value)
+            loaded = config.load_config(path)
+            self.assertEqual(loaded, Config(host="192.168.1.50"), value)
+            self.assertFalse(hasattr(loaded, "ws_port"))
 
     def test_all_keys_optional(self):
         self.assertEqual(config.load_config(self.write("[device]\nhost = crosspoint.local\n")),
@@ -88,7 +95,7 @@ class ConfigFile(support.TempDirCase):
 
     def test_malformed_file_names_the_file(self):
         for text in ("this is not an ini file\n", "[device\nhost = x\n", "[device]\nport = eighty\n",
-                     "[device]\ntimeout = soon\n", "[device]\nws_port = 1.5\n"):
+                     "[device]\ntimeout = soon\n"):
             path = self.write(text, "broken.ini")
             with self.assertRaises(errors.UsageError, msg=text) as ctx:
                 config.load_config(path)
@@ -128,7 +135,8 @@ class ResolveTarget(support.TempDirCase):
     def test_defaults(self):
         with self.no_discovery():
             target = config.resolve_target(host="10.0.0.1", env={}, config=Config())
-        self.assertEqual((target.port, target.ws_port, target.timeout), (80, 81, 10.0))
+        self.assertEqual((target.port, target.timeout), (80, 10.0))
+        self.assertFalse(hasattr(target, "ws_port"))
 
     def test_port_precedence(self):
         cfg = Config(port=7000)
@@ -142,22 +150,12 @@ class ResolveTarget(support.TempDirCase):
             self.assertEqual(r(env={"XPOINT_HOST": "h:9100"}, config=cfg).port, 9100)
             self.assertEqual(r(env={}, config=Config(host="h:9200")).port, 9200)
 
-    def test_ws_port_precedence(self):
-        cfg = Config(ws_port=7001)
-        env = {"XPOINT_WS_PORT": "8001"}
+    def test_leftover_ws_port_env_is_ignored(self):
         with self.no_discovery():
-            r = config.resolve_target
-            self.assertEqual(r(host="h", ws_port=9001, env=env, config=cfg).ws_port, 9001)
-            self.assertEqual(r(host="h", env=env, config=cfg).ws_port, 8001)
-            self.assertEqual(r(host="h", env={}, config=cfg).ws_port, 7001)
-            self.assertEqual(r(host="h", env={}, config=Config()).ws_port, 81)
-            self.assertEqual(r(host="h", port=8080, env={}, config=Config()).ws_port, 8081)
-            self.assertEqual(r(host="h:8080", env={}, config=Config()).ws_port, 8081)
-
-    def test_bad_ws_port_env(self):
-        with self.no_discovery():
-            with self.assertRaises(errors.UsageError):
-                config.resolve_target(host="h", env={"XPOINT_WS_PORT": "eighty-one"}, config=Config())
+            target = config.resolve_target(host="h", env={"XPOINT_WS_PORT": "eighty-one"}, config=Config())
+            self.assertEqual((target.host, target.port), ("h", 80))
+            with self.assertRaises(TypeError):
+                config.resolve_target(host="h", ws_port=81, env={}, config=Config())
 
     def test_timeout_precedence(self):
         with self.no_discovery():
@@ -175,8 +173,7 @@ class ResolveTarget(support.TempDirCase):
         path.write_text("[device]\nhost = 10.9.8.7\nport = 8088\n", encoding="utf-8")
         with self.no_discovery():
             target = config.resolve_target(env={"XPOINT_CONFIG": str(path)})
-        self.assertEqual((target.host, target.port, target.ws_port, target.source),
-                         ("10.9.8.7", 8088, 8089, "config"))
+        self.assertEqual((target.host, target.port, target.source), ("10.9.8.7", 8088, "config"))
 
     def test_discovery_exactly_one(self):
         calls = []
@@ -205,19 +202,20 @@ class ResolveTarget(support.TempDirCase):
         message = str(ctx.exception)
         self.assertIn("10.0.0.77", message)
         self.assertIn("10.0.0.78", message)
-        self.assertIn("--host", message)
+        self.assertEqual(ctx.exception.code, "multiple_devices")
+        self.assertIn("--host", message + " " + ctx.exception.hint)
 
     def test_make_client(self):
-        target = Target(host="127.0.0.1", port=8080, ws_port=8090, timeout=4.0, source="flag")
+        target = Target(host="127.0.0.1", port=8080, timeout=4.0, source="flag")
         client = config.make_client(target)
         self.assertIsInstance(client, DeviceClient)
-        self.assertEqual((client.host, client.port, client.ws_port), ("127.0.0.1", 8080, 8090))
+        self.assertEqual((client.host, client.port), ("127.0.0.1", 8080))
 
 
 class MakeClientLive(support.MockCase):
     def test_client_from_resolved_target_talks_to_the_mock(self):
         target = config.resolve_target(host="http://127.0.0.1:%d/" % self.dev.port,
-                                       ws_port=self.dev.ws_port, env={}, config=Config())
+                                       env={}, config=Config())
         self.assertEqual(config.make_client(target).status().version, "2.1.0")
 
 

@@ -24,8 +24,6 @@ __all__ = [
     "DirectoryNotEmptyError",
     "TransferError",
     "PartialFailureError",
-    "FirmwareError",
-    "ConversionError",
 ]
 
 
@@ -108,7 +106,7 @@ class DeviceError(XPointError):
     """The device answered with an error.
 
     Attributes:
-        status: HTTP status code, or ``None`` for WebSocket errors.
+        status: HTTP status code, or ``None`` when the client found the problem itself.
         method: HTTP method of the failed request, when known.
         path: request path (or remote path) of the failed request, when known.
         device_message: the raw text the device sent, when any.
@@ -181,18 +179,6 @@ class PartialFailureError(XPointError):
     hint = "See 'failed' for each item's error; re-run for those items."
 
     exit_code = 6
-
-
-class FirmwareError(XPointError):
-    """A GitHub release lookup, download or image verification failed."""
-
-    exit_code = 7
-
-
-class ConversionError(XPointError):
-    """A document could not be converted to EPUB."""
-
-    exit_code = 8
 
 
 def _unreachable(host: str) -> DeviceUnreachableError:

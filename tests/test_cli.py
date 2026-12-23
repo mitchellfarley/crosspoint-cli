@@ -21,6 +21,18 @@ UNREACHABLE_TAIL = ("It is probably asleep or not on the File Transfer screen. W
                     "File Transfer, wait until it shows an address, then try again.")
 
 
+#: every error code of architecture section 16.5 with its exit code
+ERROR_CODES = {
+    "usage": 2, "confirmation_required": 2, "invalid_path": 2, "local_path": 2, "invalid_setting": 2,
+    "device_not_found": 3, "multiple_devices": 3, "device_unreachable": 3, "not_crosspoint": 3,
+    "not_found": 4, "already_exists": 4, "protected_path": 4, "directory_not_empty": 4,
+    "setting_not_applied": 4, "device_error": 4,
+    "transfer_failed": 5, "partial_failure": 6, "internal_error": 1, "interrupted": 130,
+}
+
+COMMANDS = ("find", "info", "ls", "send", "pull", "rm", "mv", "mkdir", "settings")
+
+
 class CliCase(support.MockCase):
     def j(self, *argv, **kwargs):
         """Run with --json; return (result, parsed document)."""
@@ -32,18 +44,22 @@ class CliCase(support.MockCase):
         self.assertIs(doc["ok"], True)
         self.assertEqual(doc["command"], command)
 
-    def assert_error(self, result, doc, code, type_name=None):
-        self.assertEqual(result.code, code, result)
+    def assert_error(self, result, doc, exit_code, error=None):
+        """The failure object of architecture section 16.4."""
+        self.assertEqual(result.code, exit_code, result)
         self.assertIs(doc["ok"], False)
-        self.assertEqual(doc["error"]["exit_code"], code)
-        self.assertTrue(doc["error"]["message"])
-        if type_name is not None:
-            self.assertEqual(doc["error"]["type"], type_name)
-        self.assertTrue(result.err.strip(), "errors must also be explained on stderr")
+        self.assertEqual(doc["exit_code"], exit_code)
+        self.assertIn(doc["error"], ERROR_CODES, "error must be one of the documented code strings")
+        self.assertEqual(ERROR_CODES[doc["error"]], exit_code, doc["error"])
+        if error is not None:
+            self.assertEqual(doc["error"], error)
+        for field in ("message", "hint"):
+            self.assertIsInstance(doc[field], str, field)
+            self.assertTrue(doc[field].strip(), "%s must not be empty" % field)
+        self.assertEqual(result.err, "", "a --json failure writes nothing to stderr")
 
     def assert_read_only(self):
         self.assertEqual(self.dev.changing_requests(), [])
-        self.assertEqual(self.count("WS"), 0)
 
 
 class Basics(CliCase):
@@ -90,13 +106,19 @@ class Basics(CliCase):
     def test_keyboard_interrupt_is_130(self):
         with mock.patch.object(DeviceClient, "status", side_effect=KeyboardInterrupt):
             self.assertEqual(self.cli("info").code, 130)
+        with mock.patch.object(DeviceClient, "status", side_effect=KeyboardInterrupt):
+            as_json = self.cli("--json", "info")
+        self.assert_error(as_json, as_json.json(), 130, "interrupted")
 
     def test_unexpected_error_is_1(self):
         with mock.patch.object(DeviceClient, "status", side_effect=RuntimeError("kaboom")):
             result = self.cli("info")
         self.assertEqual(result.code, 1)
-        self.assertIn("Unexpected error", result.err)
+        self.assertIn("kaboom", result.err)
         self.assertNotIn("Traceback", result.err)
+        with mock.patch.object(DeviceClient, "status", side_effect=RuntimeError("kaboom")):
+            as_json = self.cli("--json", "info")
+        self.assert_error(as_json, as_json.json(), 1, "internal_error")
         with mock.patch.object(DeviceClient, "status", side_effect=RuntimeError("kaboom")):
             verbose = self.cli("info", "-v")
         self.assertEqual(verbose.code, 1)
@@ -140,7 +162,7 @@ class Info(CliCase):
 
     def test_host_from_environment(self):
         result = support.run_cli(["--json", "info"], env={
-            "XPOINT_HOST": "127.0.0.1:%d" % self.dev.port, "XPOINT_WS_PORT": str(self.dev.ws_port)})
+            "XPOINT_HOST": "127.0.0.1:%d" % self.dev.port})
         self.assertEqual(result.code, 0, result)
         self.assertEqual(result.json()["source"], "env")
 
@@ -158,8 +180,7 @@ class Info(CliCase):
         self.assertEqual(result.code, 2, result)
 
     def test_host_from_discovery(self):
-        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", ws_port=self.dev.ws_port,
-                                           source="udp", status=None)
+        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", source="udp", status=None)
         with support.patch_everywhere("discover", lambda *a, **k: [found], "xpoint.discovery"):
             result = support.run_cli(["--json", "info", "--port", str(self.dev.port)])
         self.assertEqual(result.code, 0, result)
@@ -168,8 +189,7 @@ class Info(CliCase):
     def test_nothing_discovered_is_exit_3(self):
         with support.patch_everywhere("discover", lambda *a, **k: [], "xpoint.discovery"):
             result = support.run_cli(["--json", "info"])
-        self.assertEqual(result.code, 3, result)
-        self.assertEqual(result.json()["error"]["type"], "DeviceNotFoundError")
+        self.assert_error(result, result.json(), 3, "device_not_found")
 
     def test_unreachable_device(self):
         argv = ["info", "--host", "127.0.0.1", "--port", str(support.free_port())]
@@ -181,14 +201,14 @@ class Info(CliCase):
         self.assertIn(UNREACHABLE_TAIL, text)
         as_json = support.run_cli(argv + ["--json"])
         doc = as_json.json()
-        self.assert_error(as_json, doc, 3, "DeviceUnreachableError")
+        self.assert_error(as_json, doc, 3, "device_unreachable")
         self.assertEqual(doc["command"], "info")
-        self.assertIn(UNREACHABLE_TAIL, " ".join(doc["error"]["message"].split()))
+        self.assertIn(UNREACHABLE_TAIL, " ".join((doc["message"] + " " + doc["hint"]).split()))
 
     def test_not_a_crosspoint_device(self):
         self.dev.status_override = {"model": "some router"}
         result, doc = self.j("info")
-        self.assert_error(result, doc, 3, "NotCrossPointError")
+        self.assert_error(result, doc, 3, "not_crosspoint")
 
     def test_old_firmware_warns_once_but_never_blocks(self):
         self.dev.version = "1.9.3"
@@ -244,7 +264,7 @@ class Find(CliCase):
         device = doc["devices"][0]
         self.assertEqual(device["host"], "127.0.0.1")
         self.assertEqual(device["hostname"], "CrossPoint-Reader-A1B2C3D4E5F6")
-        self.assertEqual(device["ws_port"], self.dev.ws_port)
+        self.assertNotIn("ws_port", device)
         self.assertEqual(device["source"], "udp")
         self.assertEqual(device["status"]["version"], "2.1.0")
         self.assert_read_only()
@@ -321,12 +341,12 @@ class Ls(CliCase):
 
     def test_missing(self):
         result, doc = self.j("ls", "/Nope")
-        self.assert_error(result, doc, 4, "NotFoundError")
+        self.assert_error(result, doc, 4, "not_found")
         self.assertEqual(doc["command"], "ls")
 
     def test_invalid_path(self):
         result, doc = self.j("ls", "/a/../b")
-        self.assert_error(result, doc, 2, "InvalidPathError")
+        self.assert_error(result, doc, 2, "invalid_path")
 
 
 class Mkdir(CliCase):
@@ -479,7 +499,8 @@ class Send(CliCase):
         self.assertIs(doc["ok"], False)
         self.assertEqual([s["remote"] for s in doc["sent"]], ["/other.txt"])
         self.assertEqual([f["remote"] for f in doc["failed"]], ["/My Book.epub"])
-        self.assertEqual(doc["error"]["exit_code"], 6)
+        self.assert_error(result, doc, 6, "partial_failure")
+        self.assertEqual((doc["failed"][0]["error"], bool(doc["failed"][0]["message"])), ("already_exists", True))
 
     def test_missing_local_file_is_exit_2(self):
         result, doc = self.j("send", str(self.tmp / "nope.epub"))
@@ -496,13 +517,6 @@ class Send(CliCase):
                          ["/New/Place/My Book.epub", "/New/Place/Shelf/a.epub"])
         self.assert_read_only()
         self.assertEqual(self.dev.tree(), [])
-
-    def test_via_ws(self):
-        result, doc = self.j("send", "--via", "ws", "--to", "/Books", str(self.book))
-        self.assert_ok(result, doc, "send")
-        self.assertEqual([p for (m, p) in self.dev.requests if m == "WS"], ["START:My Book.epub:3000:/Books"])
-        self.assertEqual(self.count("POST", "/upload"), 0)
-        self.assertEqual(self.dev.read_file("/Books/My Book.epub"), b"B" * 3000)
 
     def test_file_where_a_folder_is_needed(self):
         self.write_local("Shelf/Sub/a.txt", b"a")
@@ -524,9 +538,9 @@ class Send(CliCase):
         self.assert_read_only()
         self.assertEqual(self.dev.tree(), [])
 
-    def test_large_file_over_websocket(self):
+    def test_large_file(self):
         big = self.write_local("in/big.bin", os.urandom(300000))
-        result, doc = self.j("send", "--via", "ws", str(big))
+        result, doc = self.j("send", str(big))
         self.assert_ok(result, doc, "send")
         self.assertEqual(self.dev.read_file("/big.bin"), big.read_bytes())
         self.assertEqual(doc["bytes"], 300000)
@@ -637,7 +651,7 @@ class Rm(CliCase):
         self.dev.add_dir("/Empty")
 
     def test_file_and_empty_folder(self):
-        result, doc = self.j("rm", "/single.txt", "/Empty")
+        result, doc = self.j("rm", "--yes", "/single.txt", "/Empty")
         self.assert_ok(result, doc, "rm")
         self.assertEqual((sorted(doc["deleted"]), doc["failed"], doc["dry_run"]),
                          (["/Empty", "/single.txt"], [], False))
@@ -645,35 +659,56 @@ class Rm(CliCase):
         self.assertFalse(self.dev.exists("/Empty"))
 
     def test_missing(self):
-        result, doc = self.j("rm", "/nope.txt")
+        result, doc = self.j("rm", "-y", "/nope.txt")
         self.assertEqual(result.code, 4, result)
-        self.assertEqual([f["path"] for f in doc["failed"]], ["/nope.txt"])
+        self.assertEqual([(f["path"], f["error"]) for f in doc["failed"]], [("/nope.txt", "not_found")])
 
     def test_mixed_is_exit_6(self):
-        result, doc = self.j("rm", "/single.txt", "/nope.txt")
-        self.assertEqual(result.code, 6, result)
+        result, doc = self.j("rm", "-y", "/single.txt", "/nope.txt")
+        self.assert_error(result, doc, 6, "partial_failure")
         self.assertEqual(doc["deleted"], ["/single.txt"])
+        self.assertEqual([(f["path"], f["error"]) for f in doc["failed"]], [("/nope.txt", "not_found")])
+        self.assertTrue(doc["failed"][0]["message"])
         self.assertFalse(self.dev.exists("/single.txt"))
 
     def test_non_empty_folder_needs_r(self):
         before = self.dev.tree()
-        result, doc = self.j("rm", "/Books")
+        result, doc = self.j("rm", "-y", "/Books")
         self.assertEqual(result.code, 4, result)
+        self.assertEqual([(f["path"], f["error"]) for f in doc["failed"]], [("/Books", "directory_not_empty")])
         self.assertEqual(self.dev.tree(), before)
 
-    def test_recursive_needs_confirmation(self):
+    def test_nothing_is_deleted_without_yes(self):
+        """Section 16.3: every rm, recursive or not, needs --yes; it never asks."""
         before = self.dev.tree()
-        result = self.cli("rm", "-r", "/Books")  # stdin is not a terminal, no --yes
-        self.assertEqual(result.code, 2, result)
-        self.assertEqual(self.dev.tree(), before)
+        for argv in (["/single.txt"], ["/Empty"], ["-r", "/Books"], ["/single.txt", "/Empty"]):
+            for tty in (False, True):
+                result = self.cli("--json", "rm", *argv, tty=tty)
+                doc = result.json()
+                self.assert_error(result, doc, 2, "confirmation_required")
+                self.assertEqual(doc["command"], "rm")
+                self.assertIn("--yes", doc["message"] + " " + doc["hint"], argv)
+                self.assertEqual(self.dev.tree(), before, argv)
+                self.assert_read_only()
+
+    def test_without_yes_in_human_mode_names_the_flag(self):
+        before = self.dev.tree()
+        for tty in (False, True):
+            result = self.cli("rm", "-r", "/Books", tty=tty, out_tty=tty, err_tty=tty)
+            self.assertEqual(result.code, 2, result)
+            self.assertEqual(result.out, "")
+            self.assertIn("--yes", result.err)
+            self.assertEqual(self.dev.tree(), before)
+            self.assert_read_only()
+
+    def test_yes_exists_only_on_rm(self):
+        local = self.write_local("x.txt", b"x")
+        for argv in (["ls", "--yes", "/"], ["send", "--yes", str(local)], ["mkdir", "-y", "/New"],
+                     ["mv", "--yes", "/single.txt", "/s.txt"], ["settings", "set", "--yes", "sleepScreen=1"],
+                     ["pull", "--yes", "/single.txt"], ["info", "--yes"]):
+            result = self.cli(*argv)
+            self.assertEqual(result.code, 2, argv)
         self.assert_read_only()
-
-    def test_json_mode_never_prompts(self):
-        before = self.dev.tree()
-        result = self.cli("--json", "rm", "-r", "/Books", stdin="y\n", tty=True)
-        self.assertEqual(result.code, 2, result)
-        self.assertIs(result.json()["ok"], False)
-        self.assertEqual(self.dev.tree(), before)
 
     def test_recursive_with_yes(self):
         result, doc = self.j("rm", "-r", "-y", "/Books")
@@ -690,19 +725,7 @@ class Rm(CliCase):
         self.assertEqual(self.count("POST", "/delete"), 6)
         self.assertEqual(self.dev.max_concurrency, 1)
 
-    def test_interactive_confirmation(self):
-        before = self.dev.tree()
-        declined = self.cli("rm", "-r", "/Books", stdin="n\n", tty=True)
-        self.assertEqual(declined.code, 2, declined)
-        self.assertEqual(self.dev.tree(), before)
-        default_no = self.cli("rm", "-r", "/Books", stdin="\n", tty=True)
-        self.assertEqual(default_no.code, 2, default_no)
-        self.assertEqual(self.dev.tree(), before)
-        accepted = self.cli("rm", "-r", "/Books", stdin="y\n", tty=True)
-        self.assertEqual(accepted.code, 0, accepted)
-        self.assertFalse(self.dev.exists("/Books"))
-
-    def test_dry_run(self):
+    def test_dry_run_needs_no_yes(self):
         before = self.dev.tree()
         result, doc = self.j("rm", "-r", "--dry-run", "/Books")
         self.assert_ok(result, doc, "rm")
@@ -710,10 +733,15 @@ class Rm(CliCase):
         self.assertEqual(len(doc["deleted"]), 6)
         self.assertEqual(self.dev.tree(), before)
         self.assert_read_only()
+        result, doc = self.j("rm", "--dry-run", "/single.txt")
+        self.assert_ok(result, doc, "rm")
+        self.assertEqual(doc["deleted"], ["/single.txt"])
+        self.assertEqual(self.dev.tree(), before)
+        self.assert_read_only()
 
     def test_root_can_never_be_deleted(self):
         before = self.dev.tree()
-        for argv in (["rm", "/"], ["rm", "-r", "-y", "/"]):
+        for argv in (["rm", "-y", "/"], ["rm", "-r", "-y", "/"]):
             result = self.cli(*argv)
             self.assertEqual(result.code, 2, argv)
         self.assertEqual(self.dev.tree(), before)
@@ -725,9 +753,10 @@ class Rm(CliCase):
         self.dev.add_dir("/XTCache")
         before = self.dev.tree()
         for path in ("/.crosspoint/wifi.json", "/.crosspoint", "/Books/.hidden", "/XTCache"):
-            for extra in ([], ["-r", "-y"]):
-                result = self.cli("rm", *(extra + [path]))
+            for extra in (["-y"], ["-r", "-y"]):
+                result = self.cli("--json", "rm", *(extra + [path]))
                 self.assertEqual(result.code, 4, (path, extra, result))
+                self.assertEqual([f["error"] for f in result.json()["failed"]], ["protected_path"], path)
         self.assertEqual(self.dev.tree(), before)
         self.assert_read_only()
 
@@ -790,13 +819,13 @@ class Mv(CliCase):
         for dst in ("/Books/b.epub", "/Dest/b.epub"):
             self.dev.add_file(dst, b"BBB")
             result, doc = self.j("mv", "/Books/a.epub", dst)
-            self.assert_error(result, doc, 4, "AlreadyExistsError")
+            self.assert_error(result, doc, 4, "already_exists")
             self.assertEqual(self.dev.read_file(dst), b"BBB")
             self.assertEqual(self.dev.read_file("/Books/a.epub"), b"AAA")
 
     def test_missing_source_and_missing_parent(self):
         result, doc = self.j("mv", "/Books/nope.epub", "/Dest")
-        self.assert_error(result, doc, 4, "NotFoundError")
+        self.assert_error(result, doc, 4, "not_found")
         result, doc = self.j("mv", "/Books/a.epub", "/No/Such/x.epub")
         self.assertEqual(result.code, 4, result)
         self.assertEqual(self.dev.read_file("/Books/a.epub"), b"AAA")
@@ -846,8 +875,7 @@ class Settings(CliCase):
 
     def test_get_unknown_key(self):
         result, doc = self.j("settings", "get", "noSuchSetting")
-        self.assertEqual(result.code, 4, result)
-        self.assertIs(doc["ok"], False)
+        self.assert_error(result, doc, 2, "invalid_setting")
 
     def test_set_each_type(self):
         result, doc = self.j("settings", "set", "showHiddenFiles=on", "sleepScreen=light",
@@ -925,6 +953,314 @@ class Settings(CliCase):
         self.assertEqual({s["key"]: s["value"] for s in self.dev.settings}["koServerUrl"], "http://h/?a=b=c")
 
 
+class AgentFirst(CliCase):
+    """Architecture section 16: the main user is a program, not a person."""
+
+    def setUp(self):
+        super().setUp()
+        self.dev.add_file("/Books/a.epub", b"AAA")
+        self.dev.add_file("/Books/Sub/b.txt", b"b")
+        self.dev.add_file("/note.txt", b"n")
+        self.local = self.write_local("in/new.txt", b"new")
+
+    @staticmethod
+    def codes(doc):
+        """The top-level error code and the code of every failed item."""
+        return {doc["error"]} | {f["error"] for f in doc.get("failed", [])}
+
+    # ---- 16.3: no prompts ------------------------------------------------
+
+    def test_the_stdin_guard_itself_works(self):
+        for reader in (lambda: __import__("sys").stdin.readline(), lambda: input("Delete? [y/N] "),
+                       lambda: __import__("sys").stdin.read(), lambda: next(iter(__import__("sys").stdin))):
+            def asks(_argv=None, reader=reader):
+                try:
+                    reader()
+                except EOFError:
+                    pass
+                return 0
+            with mock.patch.object(cli, "main", asks):
+                with self.assertRaises(AssertionError):
+                    support.run_cli(["rm", "/note.txt"])
+
+    def test_no_command_reads_stdin(self):
+        """run_cli fails any run that touches stdin; here every command runs both ways."""
+        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", source="udp", status=None)
+        runs = (
+            ["info"], ["ls", "-R", "/"], ["mkdir", "-p", "/New/Deep"], ["send", str(self.local)],
+            ["send", str(self.local)], ["send", "--overwrite", str(self.local)],
+            ["pull", "--to", str(self.tmp / "out"), "/Books"], ["pull", "--to", str(self.tmp / "out"), "/Books"],
+            ["mv", "/note.txt", "/Books/note.txt"], ["mv", "/Books/note.txt", "/Books/a.epub"],
+            ["rm", "/new.txt"], ["rm", "-r", "/Books"], ["rm", "--dry-run", "-r", "/Books"],
+            ["rm", "-y", "/new.txt"], ["rm", "-r", "-y", "/Books"],
+            ["settings", "list"], ["settings", "get", "sleepScreen"], ["settings", "set", "sleepScreen=1"],
+            ["settings", "set", "koPassword=secret"], ["ls", "/Nope"],
+        )
+        for tty in (False, True):
+            self.dev.add_file("/Books/a.epub", b"AAA")
+            self.dev.add_file("/note.txt", b"n")
+            for argv in runs:
+                for extra in ([], ["--json"]):
+                    result = self.cli(*(extra + argv), tty=tty, out_tty=tty, err_tty=tty)
+                    self.assertIn(result.code, (0, 2, 4, 6), (argv, result))
+            with support.patch_everywhere("discover", lambda *a, **k: [found], "xpoint.discovery"):
+                result = support.run_cli(["find", "--timeout", "0.2"], tty=tty, out_tty=tty, err_tty=tty)
+            self.assertEqual(result.code, 0, result)
+
+    def test_overwriting_always_needs_its_own_flag(self):
+        self.dev.add_file("/new.txt", b"device copy")
+        target = self.write_local("out/a.epub", b"local copy")
+        for tty in (False, True):
+            sent = self.cli("--json", "send", str(self.local), tty=tty)
+            self.assertEqual(sent.code, 4, sent)
+            self.assertIn("already_exists", self.codes(sent.json()))
+            pulled = self.cli("--json", "pull", "--to", str(target.parent), "/Books/a.epub", tty=tty)
+            self.assertEqual(pulled.code, 2, pulled)
+            self.assertIn("local_path", self.codes(pulled.json()))
+            moved = self.cli("--json", "mv", "/note.txt", "/new.txt", tty=tty)
+            self.assert_error(moved, moved.json(), 4, "already_exists")
+        self.assertEqual(self.dev.read_file("/new.txt"), b"device copy")
+        self.assertEqual(target.read_bytes(), b"local copy")
+        self.assert_read_only()
+
+    def test_old_websocket_settings_are_ignored_not_errors(self):
+        """Section 16.8: a config file or environment left over from before still works."""
+        path = self.tmp / "old.ini"
+        path.write_text("[device]\nhost = 127.0.0.1\nport = %d\nws_port = 8181\n" % self.dev.port,
+                        encoding="utf-8")
+        result = support.run_cli(["--json", "info"], env={"XPOINT_CONFIG": str(path), "XPOINT_WS_PORT": "nonsense"})
+        self.assert_ok(result, result.json(), "info")
+        self.assertEqual(result.json()["source"], "config")
+        local = self.write_local("in/over-http.txt", b"x" * 70000)
+        result, doc = self.j("send", str(local))
+        self.assert_ok(result, doc, "send")
+        self.assertEqual(self.count("POST", "/upload"), 1)
+
+    def test_dry_run_only_reads(self):
+        before = self.dev.tree()
+        for argv in (["send", "--dry-run", str(self.local)], ["pull", "--dry-run", "--to", str(self.tmp / "o"), "/Books"],
+                     ["rm", "--dry-run", "-r", "/Books"], ["mv", "--dry-run", "/note.txt", "/n2.txt"],
+                     ["mkdir", "--dry-run", "-p", "/A/B"], ["settings", "set", "--dry-run", "sleepScreen=1"]):
+            result, doc = self.j(*argv)
+            self.assert_ok(result, doc, argv[0])
+            self.assertIs(doc["dry_run"], True, argv)
+        self.assertEqual(self.dev.tree(), before)
+        self.assertFalse((self.tmp / "o").exists())
+        self.assert_read_only()
+
+    # ---- 16.4 and 16.5: one failure object, stable codes -------------------
+
+    def test_failure_object_shape(self):
+        result, doc = self.j("rm", "/note.txt")
+        self.assert_error(result, doc, 2, "confirmation_required")
+        self.assertEqual(doc["command"], "rm")
+        self.assertTrue({"ok", "command", "error", "message", "hint", "exit_code"} <= set(doc), sorted(doc))
+        self.assertIsInstance(doc["error"], str, "error is the code string, not a nested object")
+        self.assertNotIn("type", doc)
+        self.assertEqual(result.out.count("\n"), 1, "one object on one line, then a newline")
+
+    def test_every_error_code_with_its_exit_code_and_a_hint(self):
+        """Each code of 16.5, triggered for real against the fake reader."""
+        two = [discovery.DiscoveredDevice(host=h, hostname="x", source="udp", status=None)
+               for h in ("127.0.0.1", "127.0.0.2")]
+        have = self.write_local("have/a.epub", b"mine")
+        dead = ["--host", "127.0.0.1", "--port", str(support.free_port())]
+        seen = set()
+
+        def check(code, argv, prepare=None, plain=False):
+            if prepare is not None:
+                prepare()
+            result = support.run_cli(["--json"] + argv) if plain else self.cli("--json", *argv)
+            doc = result.json()
+            self.assert_error(result, doc, doc["exit_code"])
+            self.assertIn(code, self.codes(doc), (argv, doc))
+            if doc["error"] != code:  # a multi-item command reporting the item's code in `failed`
+                item = [f for f in doc["failed"] if f["error"] == code][0]
+                self.assertTrue(item["message"], argv)
+                self.assertEqual(len(doc["failed"]), 1, argv)
+                self.assertEqual(result.code, ERROR_CODES[code], (argv, "one failed item decides the exit code"))
+            seen.add(code)
+            return doc
+
+        check("usage", ["ls", "--no-such-flag"])
+        check("confirmation_required", ["rm", "-r", "/Books"])
+        check("invalid_path", ["ls", "/a/../b"])
+        check("local_path", ["pull", "--to", str(have.parent), "/Books/a.epub"])
+        check("invalid_setting", ["settings", "get", "noSuchSetting"])
+        check("invalid_setting", ["settings", "set", "sleepScreen=99"])
+        check("invalid_setting", ["settings", "set", "noSuchSetting=1"])
+        with support.patch_everywhere("discover", lambda *a, **k: [], "xpoint.discovery"):
+            check("device_not_found", ["info"], plain=True)
+        with support.patch_everywhere("discover", lambda *a, **k: list(two), "xpoint.discovery"):
+            doc = check("multiple_devices", ["ls", "/", "--port", str(self.dev.port)], plain=True)
+            for device in two:
+                self.assertIn(device.host, doc["message"] + " " + doc["hint"], "the addresses are listed")
+        doc = check("device_unreachable", ["info"] + dead, plain=True)
+        self.assertIn("File Transfer", doc["message"] + " " + doc["hint"])
+
+        def not_crosspoint():
+            self.dev.status_override = {"model": "some router"}
+
+        check("not_crosspoint", ["info"], not_crosspoint)
+        self.dev.status_override = None
+        check("not_found", ["ls", "/Nope"])
+        check("not_found", ["mv", "/Nope.txt", "/x.txt"])
+        check("already_exists", ["mv", "/note.txt", "/Books/a.epub"])
+        check("already_exists", ["mkdir", "/Books"])
+        check("protected_path", ["rm", "-y", "/XTCache"], lambda: self.dev.add_dir("/XTCache"))
+        check("directory_not_empty", ["rm", "-y", "/Books"])
+        check("setting_not_applied", ["settings", "set", "sleepScreen=1"],
+              lambda: self.dev.fail_next("POST", "/api/settings", 200, "Applied 0 setting(s)"))
+        doc = check("device_error", ["ls", "/Books"],
+                    lambda: self.dev.fail_next("GET", "/api/files", 500, "SD card not ready", times=20))
+        self.assertIn("SD card not ready", doc["message"], "the reader's own words are passed on")
+        self.dev.clear_faults()
+        check("transfer_failed", ["send", str(self.local)], lambda: self.dev.drop_next_upload(100))
+        check("partial_failure", ["rm", "-y", "/note.txt", "/nope.txt"])
+        with mock.patch.object(DeviceClient, "status", side_effect=RuntimeError("kaboom")):
+            check("internal_error", ["info"])
+        with mock.patch.object(DeviceClient, "status", side_effect=KeyboardInterrupt):
+            check("interrupted", ["info"])
+        self.assertEqual(seen, set(ERROR_CODES), "codes of section 16.5 without a test")
+
+    def test_bad_arguments_with_json_give_the_usage_object(self):
+        cases = (["--json"], ["--json", "no-such-command"], ["no-such-command", "--json"],
+                 ["ls", "--no-such-flag", "--json"], ["--json", "mv", "/only-one"], ["send", "--json"],
+                 ["--json", "settings"], ["--json", "settings", "set"], ["--json", "ls", "--port", "eighty"],
+                 ["--json", "send", "--overwrite", "--skip-existing", str(self.local)])
+        for argv in cases:
+            result = support.run_cli(argv)
+            try:
+                doc = result.json()
+            except Exception as exc:
+                self.fail("%r did not print one JSON object: %s\n%r" % (argv, exc, result))
+            self.assert_error(result, doc, 2, "usage")
+            self.assertIn("command", doc, argv)
+            self.assertIn(doc["command"], (None,) + COMMANDS, argv)
+            self.assertNotIn("usage: ", result.out, argv)
+        for argv in (["--json"], ["--json", "no-such-command"], ["no-such-command", "--json"]):
+            self.assertIsNone(support.run_cli(argv).json()["command"], argv)
+        self.assertEqual(self.dev.requests, [])
+
+    def test_bad_arguments_without_json_are_explained_on_stderr(self):
+        for argv in (["no-such-command"], ["ls", "--no-such-flag"], ["mv", "/only-one"]):
+            result = support.run_cli(argv)
+            self.assertEqual((result.code, result.out), (2, ""), argv)
+            self.assertTrue(result.err.strip(), argv)
+        self.assertEqual(self.dev.requests, [])
+
+    def test_removed_commands_are_usage_errors(self):
+        removed = (["sync", str(self.tmp), "/Books"], ["sync", "--dry-run", str(self.tmp), "/Books"],
+                   ["backup", "--to", str(self.tmp / "b")], ["convert", str(self.local)],
+                   ["firmware"], ["firmware", "latest"], ["firmware", "download"],
+                   ["firmware", "push", str(self.local)], ["send", "--epub", str(self.local)],
+                   ["send", "--via", "ws", str(self.local)], ["send", "--via", "http", str(self.local)],
+                   ["--ws-port", "81", "info"], ["info", "--ws-port", "81"])
+        for argv in removed:
+            human = self.cli(*argv)
+            self.assertEqual((human.code, human.out), (2, ""), argv)
+            as_json = self.cli("--json", *argv)
+            self.assert_error(as_json, as_json.json(), 2, "usage")
+        self.assertEqual(self.dev.requests, [])
+        self.assertEqual(self.dev.tree(), ["/Books/", "/Books/Sub/", "/Books/Sub/b.txt", "/Books/a.epub", "/note.txt"])
+        import xpoint
+        import importlib
+        for module in ("sync", "convert", "firmware", "ws"):
+            with self.assertRaises(ImportError, msg=module):
+                importlib.import_module("xpoint." + module)
+        self.assertEqual(xpoint.__version__, "0.1.0")
+
+    # ---- 16.4: quiet, predictable, self-describing ---------------------------
+
+    def test_top_level_help_fits_one_screen(self):
+        for env in ({}, {"COLUMNS": "80"}, {"COLUMNS": "200"}, {"COLUMNS": "40"}):
+            result = support.run_cli(["--help"], env=env)
+            self.assertEqual((result.code, result.err), (0, ""), env)
+            lines = result.out.rstrip("\n").splitlines()
+            self.assertLessEqual(len(lines), 24, "xpoint --help is %d lines (%r)" % (len(lines), env))
+            too_wide = [line for line in lines if len(line) > 80]
+            self.assertEqual(too_wide, [], env)
+            for command in COMMANDS:
+                self.assertRegex(result.out, r"(?m)^\s+%s\b|[{,]%s[,}]" % (command, command),
+                                 "%s is missing from --help" % command)
+            for gone in ("sync", "backup", "convert", "firmware", "epub", "--ws-port", "websocket"):
+                self.assertNotIn(gone, result.out.lower())
+
+    def test_each_subcommand_help_ends_with_one_example(self):
+        subcommands = [[c] for c in COMMANDS if c != "settings"] + [["settings", a] for a in ("list", "get", "set")]
+        for argv in subcommands:
+            result = support.run_cli(argv + ["--help"])
+            self.assertEqual((result.code, result.err), (0, ""), argv)
+            lines = [line for line in result.out.splitlines() if line.strip()]
+            self.assertTrue(lines[-1].startswith("Example: "), (argv, lines[-1]))
+            self.assertIn("xpoint ", lines[-1], argv)
+            words = lines[-1].split()
+            self.assertTrue(all(word in words for word in argv), "the example shows this command: %r" % lines[-1])
+            self.assertEqual(len([line for line in lines if line.startswith("Example: ")]), 1, argv)
+            for gone in ("--epub", "sync", "backup", "firmware push", "--via", "--ws-port"):
+                self.assertNotIn(gone, result.out, argv)
+        result = support.run_cli(["settings", "--help"])
+        self.assertEqual(result.code, 0)
+        self.assertIn("Example: ", result.out)
+        self.assertEqual(self.dev.requests, [])
+
+    def test_help_examples_are_valid_command_lines(self):
+        """Every example must at least get past the argument parser."""
+        import shlex
+        subcommands = [[c] for c in COMMANDS if c != "settings"] + [["settings", a] for a in ("list", "get", "set")]
+        parser = cli.build_parser()
+        for argv in subcommands:
+            out = support.run_cli(argv + ["--help"]).out
+            example = [line for line in out.splitlines() if line.startswith("Example: ")]
+            self.assertEqual(len(example), 1, argv)
+            words = shlex.split(example[0][len("Example: "):])
+            self.assertEqual(words[0], "xpoint", example)
+            try:
+                with mock.patch("sys.stderr", new=__import__("io").StringIO()):
+                    parser.parse_args(words[1:])
+            except SystemExit:
+                self.fail("the example in `xpoint %s --help` is not accepted: %s" % (" ".join(argv), example[0]))
+
+    def test_no_colour_and_no_carriage_returns_when_piped(self):
+        runs = (["info"], ["ls", "-l", "/"], ["ls", "/Nope"], ["send", str(self.local)], ["rm", "/note.txt"],
+                ["settings", "list"], ["--help"], ["rm", "--help"])
+        for argv in runs:
+            for extra in ([], ["--json"]):
+                result = self.cli(*(extra + argv))
+                text = result.out + result.err
+                self.assertNotIn("\x1b", text, argv)
+                self.assertNotIn("\r", text, argv)
+
+    def test_listing_order_is_folders_first_then_by_name_ignoring_case(self):
+        for name in ("zeta.txt", "Alpha.txt", "beta.txt", "Gamma.epub"):
+            self.dev.add_file("/Mix/" + name, b"x")
+        for name in ("yard", "Xylo", "apple"):
+            self.dev.add_dir("/Mix/" + name)
+        expected = ["apple", "Xylo", "yard", "Alpha.txt", "beta.txt", "Gamma.epub", "zeta.txt"]
+        for _ in range(2):
+            result, doc = self.j("ls", "/Mix")
+            self.assertEqual([e["name"] for e in doc["entries"]], expected)
+        human = self.cli("ls", "/Mix")
+        positions = [human.out.index(name) for name in expected]
+        self.assertEqual(positions, sorted(positions), human.out)
+
+    def test_result_lists_follow_argument_order(self):
+        for name in ("c.txt", "a.txt", "b.txt"):
+            self.dev.add_file("/Order/" + name, b"x")
+        args = ["/Order/c.txt", "/Order/a.txt", "/Order/b.txt"]
+        result, doc = self.j("pull", "--to", str(self.tmp / "o"), *args)
+        self.assertEqual([p["remote"] for p in doc["pulled"]], args)
+        result, doc = self.j("rm", "--dry-run", *args)
+        self.assertEqual(doc["deleted"], args)
+        result, doc = self.j("rm", "-y", *args)
+        self.assertEqual(doc["deleted"], args)
+        result, doc = self.j("mkdir", "/Z", "/A", "/M")
+        self.assertEqual(doc["created"], ["/Z", "/A", "/M"])
+        locals_ = [self.write_local("ord/" + n, b"x") for n in ("z.txt", "a.txt", "m.txt")]
+        result, doc = self.j("send", *[str(p) for p in locals_])
+        self.assertEqual([s["remote"] for s in doc["sent"]], ["/z.txt", "/a.txt", "/m.txt"])
+
+
 class JsonContract(CliCase):
     """Every command, success or failure, prints exactly one JSON object."""
 
@@ -934,7 +1270,8 @@ class JsonContract(CliCase):
         runs = (
             ["info"], ["ls", "/"], ["ls", "/Nope"], ["mkdir", "/New"], ["mkdir", "/New"],
             ["send", str(local)], ["send", str(local)], ["pull", "--to", str(self.tmp / "o"), "/Books/a.epub"],
-            ["rm", "/x.txt"], ["rm", "/x.txt"], ["rm", "-r", "/Books"], ["mv", "/Books/a.epub", "/Books/b.epub"],
+            ["rm", "-y", "/x.txt"], ["rm", "-y", "/x.txt"], ["rm", "-r", "/Books"],
+            ["mv", "/Books/a.epub", "/Books/b.epub"],
             ["mv", "/Nope", "/x"], ["settings", "list"],
             ["settings", "get", "nope"], ["settings", "set", "sleepScreen=1"],
             ["settings", "set", "sleepScreen=99"], ["ls", "bad:path"],
@@ -950,8 +1287,7 @@ class JsonContract(CliCase):
             self.assertEqual(doc["ok"], result.code == 0, argv)
             self.assertEqual(doc["command"], argv[0], argv)
             if not doc["ok"]:
-                self.assertEqual(doc["error"]["exit_code"], result.code, argv)
-                self.assertRegex(doc["error"]["type"], r"^[A-Z][A-Za-z]+Error$", argv)
+                self.assert_error(result, doc, result.code)
 
     def test_warnings_never_pollute_json_stdout(self):
         self.dev.version = "1.2.3"
@@ -962,11 +1298,24 @@ class JsonContract(CliCase):
         self.assertEqual([e["name"] for e in result.json()["entries"]], ["a.txt"])
         self.assertTrue(result.err.strip())
 
+    def test_old_firmware_warning_with_json_goes_to_stderr_even_on_failure(self):
+        """Section 16.4 as clarified: the warning is the one thing a --json run may write to stderr."""
+        self.dev.version = "1.9.3"
+        for argv, code in ((["ls", "/"], 0), (["ls", "/Nope"], 4)):
+            result = self.cli("--json", *argv)
+            self.assertEqual(result.code, code, (argv, result))
+            self.assertEqual(result.json()["ok"], code == 0)
+            self.assertIn("1.9.3", result.err, argv)
+            self.assertEqual(len(result.err.strip().splitlines()), 1, "one warning line, nothing else")
+            quiet = self.cli("--json", "--quiet", *argv)
+            self.assertEqual((quiet.code, quiet.err), (code, ""), argv)
+            self.assertEqual(quiet.json()["ok"], code == 0)
+
     def test_status_is_checked_once_per_command(self):
         self.dev.add_file("/Books/a.epub", b"a")
         local = self.write_local("lib/x.txt", b"x")
         for argv in (["ls", "-R", "/"], ["send", str(local)],
-                     ["pull", "--to", str(self.tmp / "o"), "/Books"], ["rm", "/x.txt"],
+                     ["pull", "--to", str(self.tmp / "o"), "/Books"], ["rm", "-y", "/x.txt"],
                      ["settings", "list"]):
             self.dev.clear_requests()
             result = self.cli("--json", *argv)
@@ -978,17 +1327,35 @@ class JsonContract(CliCase):
         self.assertEqual(result.code, 4)
         self.assertTrue(result.err.strip())
 
+    def test_human_errors_are_an_error_line_and_a_hint_line(self):
+        self.dev.add_file("/x.txt", b"old")
+        for argv, code in ((["ls", "/Nope"], 4), (["rm", "/x.txt"], 2), (["mv", "/Nope", "/y.txt"], 4),
+                           (["ls", "/a/../b"], 2), (["settings", "get", "nope"], 2)):
+            result = self.cli(*argv)
+            self.assertEqual(result.code, code, (argv, result))
+            lines = result.err.splitlines()
+            self.assertEqual(len(lines), 2, (argv, result.err))
+            self.assertTrue(lines[0].startswith("error: ") and len(lines[0]) > len("error: "), lines)
+            self.assertTrue(lines[1].startswith("hint: ") and len(lines[1]) > len("hint: "), lines)
+            self.assertNotIn("\x1b", result.out + result.err, "no colour, ever")
+
     def test_progress_only_on_a_terminal_and_never_with_quiet_or_json(self):
         local = self.write_local("big.bin", b"x" * 300000)
-        shown = self.cli("send", str(local), err_tty=True)
+        shown = self.cli("send", str(local), out_tty=True, err_tty=True)
         self.assertEqual(shown.code, 0, shown)
         self.assertIn("%", shown.err)
         self.assertNotIn("%", shown.out)
         for flag in ("--quiet", "--json"):
-            hidden = self.cli(flag, "send", "--overwrite", str(local), err_tty=True)
+            hidden = self.cli(flag, "send", "--overwrite", str(local), out_tty=True, err_tty=True)
             self.assertEqual(hidden.code, 0, (flag, hidden))
             self.assertNotIn("%", hidden.err, flag)
             self.assertNotIn("\r", hidden.err, flag)
+        # section 16.4: both stdout and stderr must be terminals
+        for kwargs in ({"err_tty": True}, {"out_tty": True}):
+            piped = self.cli("send", "--overwrite", str(local), **kwargs)
+            self.assertEqual(piped.code, 0, (kwargs, piped))
+            self.assertNotIn("%", piped.err, kwargs)
+            self.assertNotIn("\r", piped.err + piped.out, kwargs)
 
     def test_no_progress_noise_when_not_a_terminal(self):
         local = self.write_local("big.bin", b"x" * 200000)
