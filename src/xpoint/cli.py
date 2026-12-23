@@ -168,7 +168,6 @@ class _Context:
         self.verbose = bool(getattr(args, "verbose", False))
         self.command: Optional[str] = getattr(args, "command", None)
         self.result: Dict[str, Any] = {}
-        self.held_warnings: List[str] = []
         self.client: Optional[DeviceClient] = None
         self.target: Optional[_config.Target] = None
         self.status: Optional[DeviceStatus] = None
@@ -185,13 +184,8 @@ class _Context:
             print(line, file=sys.stderr)
 
     def warn(self, line: str) -> None:
-        """A warning (stderr). In --json mode it is held back and only shown if
-        the command succeeds, because a JSON failure writes nothing to stderr."""
-        if self.quiet:
-            return
-        if self.json:
-            self.held_warnings.append(line)
-        else:
+        """A warning (stderr), also in --json mode; only --quiet silences it."""
+        if not self.quiet:
             print("warning: " + line, file=sys.stderr)
 
     def error(self, line: str) -> None:
@@ -242,18 +236,20 @@ class _Context:
         logger.setLevel(logging.DEBUG)
 
     def _check_firmware(self, status: DeviceStatus) -> None:
+        """Warn (one line, never blocking) about firmware xpoint was not written for."""
         wanted = ".".join(str(part) for part in MIN_TESTED_VERSION)
+        problems = []
         if status.firmware_family != "crosspoint":
-            self.warn("this reader reports firmware family %r, not 'crosspoint'. It may be a "
-                      "fork, and some commands may behave differently."
-                      % (status.firmware_family or "unknown"))
+            problems.append("it reports firmware family %r, not 'crosspoint'"
+                            % (status.firmware_family or "unknown"))
         version = status.version_tuple
         if version is None:
-            self.warn("could not understand the reader's firmware version %r. xpoint was written "
-                      "for CrossPoint %s and later." % (status.version, wanted))
+            problems.append("its firmware version %r could not be understood" % status.version)
         elif tuple(version) < tuple(MIN_TESTED_VERSION):
-            self.warn("the reader runs firmware %s, older than %s which xpoint was written for. "
-                      "Some commands may not work." % (status.version, wanted))
+            problems.append("it runs firmware %s, older than %s" % (status.version, wanted))
+        if problems:
+            self.warn("xpoint was written for CrossPoint %s and later, and this reader may "
+                      "behave differently: %s." % (wanted, "; ".join(problems)))
 
 
 class _RemoteView:
@@ -1442,8 +1438,6 @@ def _run(arguments: List[str]) -> int:
     try:
         args.func(ctx)
         _emit_json(ctx, True)
-        for line in ctx.held_warnings:
-            print("warning: " + line, file=sys.stderr)
         sys.stdout.flush()
         return 0
     except XPointError as exc:
