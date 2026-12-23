@@ -18,7 +18,7 @@ import re
 import sys
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from . import __version__
 from . import config as _config
@@ -78,6 +78,34 @@ def _refuse_protected(path: str, action: str) -> None:
         raise ProtectedPathError(
             "Refusing to %s %s: it is a hidden or system item (a name starting with '.', or a "
             "folder the reader protects). xpoint does not change those." % (action, path))
+
+
+# Limits for walking the reader's folders. A real FAT card cannot hold paths
+# this deep or this long; a listing that claims otherwise is broken or hostile.
+_MAX_WALK_DEPTH = 32
+_MAX_WALK_PATH = 1024
+_MAX_WALK_ENTRIES = 100000
+
+
+def _walk(client: DeviceClient, top: str) -> Iterator[Tuple[str, List[RemoteEntry], List[RemoteEntry]]]:
+    """DeviceClient.walk with a depth limit, a size limit and a cycle guard, so
+    ls -R, pull and rm -r always end, whatever the listing claims."""
+    base_depth = top.rstrip("/").count("/")
+    seen: Set[str] = set()
+    entries = 0
+    for dir_path, subdirs, files in client.walk(top):
+        key = dir_path.lower()
+        entries += len(subdirs) + len(files)
+        if (key in seen or dir_path.rstrip("/").count("/") - base_depth > _MAX_WALK_DEPTH
+                or len(dir_path) > _MAX_WALK_PATH or entries > _MAX_WALK_ENTRIES):
+            raise DeviceError(
+                "The reader's listing of %s is implausibly deep or large (more than %d levels, "
+                "%d items, or a folder listed twice), so xpoint stopped reading it."
+                % (top, _MAX_WALK_DEPTH, _MAX_WALK_ENTRIES),
+                hint="Check that the address is really the reader; list one folder at a time "
+                     "with xpoint ls.")
+        seen.add(key)
+        yield dir_path, subdirs, files
 
 
 class _Failed(XPointError):
@@ -411,7 +439,7 @@ def _cmd_ls(ctx: _Context) -> None:
     if not entry.is_dir:
         entries = [entry]
     elif args.recursive:
-        for _dir, subdirs, files in client.walk(entry.path):
+        for _dir, subdirs, files in _walk(client, entry.path):
             entries.extend(subdirs)
             entries.extend(files)
     else:
@@ -639,7 +667,7 @@ def _collect_remote_files(client: DeviceClient, top: RemoteEntry
     folders: List[List[str]] = []
     unsafe: List[str] = []
     base = "" if top.path == "/" else top.path
-    for dir_path, _subdirs, dir_files in client.walk(top.path):
+    for dir_path, _subdirs, dir_files in _walk(client, top.path):
         rel = dir_path[len(base):].strip("/")
         parts = _local_parts(rel)
         if parts is None:
@@ -808,7 +836,7 @@ def _cmd_rm(ctx: _Context) -> None:
             if args.recursive:
                 files: List[str] = []
                 folders: List[str] = []
-                for dir_path, _subdirs, dir_files in client.walk(entry.path):
+                for dir_path, _subdirs, dir_files in _walk(client, entry.path):
                     folders.append(dir_path)
                     files.extend(f.path for f in dir_files)
                 folders.sort(key=lambda p: (-p.count("/"), p.lower()))
