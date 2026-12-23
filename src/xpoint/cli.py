@@ -30,7 +30,7 @@ from .client import (FAT_FORBIDDEN_CHARS, MIN_TESTED_VERSION, DeviceClient,
                      normalize_remote_path, split_remote, validate_name)
 from .errors import (AlreadyExistsError, DeviceError, DeviceNotFoundError,
                      DeviceUnreachableError, DirectoryNotEmptyError, InvalidPathError, LocalPathError,
-                     NotFoundError, PartialFailureError, ProtectedPathError, UsageError,
+                     NotFoundError, OutcomeUnknownError, PartialFailureError, ProtectedPathError, UsageError,
                      XPointError)
 
 _HIDDEN_HINT = ("It probably contains hidden files: the reader hides names starting with '.' "
@@ -148,6 +148,17 @@ def _print_traceback() -> None:
         _print(line, sys.stderr)
 
 
+# After either of these a batch stops: the reader is not answering, or it did
+# not confirm a change, so what is on the card is no longer known.
+_STOPS_BATCH = (DeviceUnreachableError, OutcomeUnknownError)
+
+
+def _not_attempted(stopped: XPointError) -> str:
+    if isinstance(stopped, OutcomeUnknownError):
+        return "Not attempted: the reader did not confirm an earlier change."
+    return "Not attempted: the reader stopped answering."
+
+
 class _Failed(XPointError):
     """Ends a multi-item command with the code, hint and exit code of the one
     kind of error behind it."""
@@ -177,7 +188,14 @@ def _finish_multi(ctx: "_Context", failures: Sequence[XPointError], succeeded: i
         ctx.error("failed: %s" % _brief(str(failure)))
     if succeeded == 0 and len({f.code for f in failures}) == 1:
         raise _Failed("All %d items failed." % len(failures), first)
-    raise PartialFailureError("%d of %d items failed." % (len(failures), len(failures) + succeeded))
+    message = "%d of %d items failed." % (len(failures), len(failures) + succeeded)
+    if any(isinstance(f, OutcomeUnknownError) for f in failures):
+        # Repeating the command blindly is not safe: one change may have been made.
+        raise PartialFailureError(
+            message, hint="The reader did not confirm one change, so it may or may not have "
+                          "been made. Check with xpoint ls before repeating anything; see "
+                          "'failed' for each item.")
+    raise PartialFailureError(message)
 
 
 class _Progress:
@@ -364,7 +382,7 @@ class _RemoteView:
             return known
         try:
             actual = self._ensure(path)
-        except DeviceUnreachableError:
+        except _STOPS_BATCH:
             raise
         except XPointError as exc:
             self._ensured[key] = exc
@@ -641,7 +659,7 @@ def _cmd_send(ctx: _Context) -> None:
             if stopped is not None:
                 failures.append(stopped)
                 failed.append(_failure_item(stopped, local=job.shown, remote=target,
-                                            message="Not attempted: the reader stopped answering."))
+                                            message=_not_attempted(stopped)))
                 continue
             progress = None
             try:
@@ -676,7 +694,7 @@ def _cmd_send(ctx: _Context) -> None:
                 if progress is not None:
                     progress.finish()
                 _fail(job.shown, target, exc)
-                if isinstance(exc, DeviceUnreachableError):
+                if isinstance(exc, _STOPS_BATCH):
                     stopped = exc
             except KeyboardInterrupt:
                 if progress is not None:
@@ -689,7 +707,7 @@ def _cmd_send(ctx: _Context) -> None:
                 break
             try:
                 view.ensure_dir(remote_folder)
-            except DeviceUnreachableError as exc:
+            except _STOPS_BATCH as exc:
                 _fail(local_folder, remote_folder, exc)
                 stopped = exc
             except XPointError as exc:
@@ -837,7 +855,7 @@ def _cmd_pull(ctx: _Context) -> None:
         if stopped is not None:
             failures.append(stopped)
             failed.append(_failure_item(stopped, remote=entry.path, local=str(local),
-                                        message="Not attempted: the reader stopped answering."))
+                                        message=_not_attempted(stopped)))
             continue
         progress = None
         try:
@@ -866,7 +884,7 @@ def _cmd_pull(ctx: _Context) -> None:
             if progress is not None:
                 progress.finish()
             _fail(entry.path, local, exc)
-            if isinstance(exc, DeviceUnreachableError):
+            if isinstance(exc, _STOPS_BATCH):
                 stopped = exc
         except KeyboardInterrupt:
             if progress is not None:
@@ -963,7 +981,7 @@ def _cmd_rm(ctx: _Context) -> None:
             if stopped is not None:
                 failures.append(stopped)
                 failed.append(_failure_item(
-                    stopped, path=path, message="Not attempted: the reader stopped answering."))
+                    stopped, path=path, message=_not_attempted(stopped)))
                 continue
             try:
                 if is_folder and any(b.lower().startswith(path.lower() + "/") for b in broken):
@@ -981,7 +999,7 @@ def _cmd_rm(ctx: _Context) -> None:
             except XPointError as exc:
                 broken.append(path)
                 _fail(path, exc)
-                if isinstance(exc, DeviceUnreachableError):
+                if isinstance(exc, _STOPS_BATCH):
                     stopped = exc
     if dry:
         ctx.info("Dry run, nothing was deleted: %s and %s would be removed."
@@ -1112,7 +1130,12 @@ def _cmd_mkdir(ctx: _Context) -> None:
             planned.add(path.lower())
         return True
 
+    stopped: Optional[XPointError] = None
     for path in paths:
+        if stopped is not None:
+            failures.append(stopped)
+            failed.append(_failure_item(stopped, path=path, message=_not_attempted(stopped)))
+            continue
         try:
             _refuse_protected(path, "create")
             if dry:
@@ -1130,6 +1153,8 @@ def _cmd_mkdir(ctx: _Context) -> None:
         except XPointError as exc:
             failures.append(exc)
             failed.append(_failure_item(exc, path=path))
+            if isinstance(exc, OutcomeUnknownError):
+                stopped = exc
     _finish_multi(ctx, failures, len(created) + len(existing))
 
 
