@@ -60,7 +60,6 @@ class CliCase(support.MockCase):
 
     def assert_read_only(self):
         self.assertEqual(self.dev.changing_requests(), [])
-        self.assertEqual(self.count("WS"), 0)
 
 
 class Basics(CliCase):
@@ -163,7 +162,7 @@ class Info(CliCase):
 
     def test_host_from_environment(self):
         result = support.run_cli(["--json", "info"], env={
-            "XPOINT_HOST": "127.0.0.1:%d" % self.dev.port, "XPOINT_WS_PORT": str(self.dev.ws_port)})
+            "XPOINT_HOST": "127.0.0.1:%d" % self.dev.port})
         self.assertEqual(result.code, 0, result)
         self.assertEqual(result.json()["source"], "env")
 
@@ -181,8 +180,7 @@ class Info(CliCase):
         self.assertEqual(result.code, 2, result)
 
     def test_host_from_discovery(self):
-        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", ws_port=self.dev.ws_port,
-                                           source="udp", status=None)
+        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", source="udp", status=None)
         with support.patch_everywhere("discover", lambda *a, **k: [found], "xpoint.discovery"):
             result = support.run_cli(["--json", "info", "--port", str(self.dev.port)])
         self.assertEqual(result.code, 0, result)
@@ -266,7 +264,7 @@ class Find(CliCase):
         device = doc["devices"][0]
         self.assertEqual(device["host"], "127.0.0.1")
         self.assertEqual(device["hostname"], "CrossPoint-Reader-A1B2C3D4E5F6")
-        self.assertEqual(device["ws_port"], self.dev.ws_port)
+        self.assertNotIn("ws_port", device)
         self.assertEqual(device["source"], "udp")
         self.assertEqual(device["status"]["version"], "2.1.0")
         self.assert_read_only()
@@ -520,13 +518,6 @@ class Send(CliCase):
         self.assert_read_only()
         self.assertEqual(self.dev.tree(), [])
 
-    def test_via_ws(self):
-        result, doc = self.j("send", "--via", "ws", "--to", "/Books", str(self.book))
-        self.assert_ok(result, doc, "send")
-        self.assertEqual([p for (m, p) in self.dev.requests if m == "WS"], ["START:My Book.epub:3000:/Books"])
-        self.assertEqual(self.count("POST", "/upload"), 0)
-        self.assertEqual(self.dev.read_file("/Books/My Book.epub"), b"B" * 3000)
-
     def test_file_where_a_folder_is_needed(self):
         self.write_local("Shelf/Sub/a.txt", b"a")
         self.write_local("Shelf/top.txt", b"t")
@@ -547,9 +538,9 @@ class Send(CliCase):
         self.assert_read_only()
         self.assertEqual(self.dev.tree(), [])
 
-    def test_large_file_over_websocket(self):
+    def test_large_file(self):
         big = self.write_local("in/big.bin", os.urandom(300000))
-        result, doc = self.j("send", "--via", "ws", str(big))
+        result, doc = self.j("send", str(big))
         self.assert_ok(result, doc, "send")
         self.assertEqual(self.dev.read_file("/big.bin"), big.read_bytes())
         self.assertEqual(doc["bytes"], 300000)
@@ -994,8 +985,7 @@ class AgentFirst(CliCase):
 
     def test_no_command_reads_stdin(self):
         """run_cli fails any run that touches stdin; here every command runs both ways."""
-        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", ws_port=self.dev.ws_port,
-                                           source="udp", status=None)
+        found = discovery.DiscoveredDevice(host="127.0.0.1", hostname="x", source="udp", status=None)
         runs = (
             ["info"], ["ls", "-R", "/"], ["mkdir", "-p", "/New/Deep"], ["send", str(self.local)],
             ["send", str(self.local)], ["send", "--overwrite", str(self.local)],
@@ -1033,6 +1023,19 @@ class AgentFirst(CliCase):
         self.assertEqual(target.read_bytes(), b"local copy")
         self.assert_read_only()
 
+    def test_old_websocket_settings_are_ignored_not_errors(self):
+        """Section 16.8: a config file or environment left over from before still works."""
+        path = self.tmp / "old.ini"
+        path.write_text("[device]\nhost = 127.0.0.1\nport = %d\nws_port = 8181\n" % self.dev.port,
+                        encoding="utf-8")
+        result = support.run_cli(["--json", "info"], env={"XPOINT_CONFIG": str(path), "XPOINT_WS_PORT": "nonsense"})
+        self.assert_ok(result, result.json(), "info")
+        self.assertEqual(result.json()["source"], "config")
+        local = self.write_local("in/over-http.txt", b"x" * 70000)
+        result, doc = self.j("send", str(local))
+        self.assert_ok(result, doc, "send")
+        self.assertEqual(self.count("POST", "/upload"), 1)
+
     def test_dry_run_only_reads(self):
         before = self.dev.tree()
         for argv in (["send", "--dry-run", str(self.local)], ["pull", "--dry-run", "--to", str(self.tmp / "o"), "/Books"],
@@ -1058,7 +1061,7 @@ class AgentFirst(CliCase):
 
     def test_every_error_code_with_its_exit_code_and_a_hint(self):
         """Each code of 16.5, triggered for real against the fake reader."""
-        two = [discovery.DiscoveredDevice(host=h, hostname="x", ws_port=81, source="udp", status=None)
+        two = [discovery.DiscoveredDevice(host=h, hostname="x", source="udp", status=None)
                for h in ("127.0.0.1", "127.0.0.2")]
         have = self.write_local("have/a.epub", b"mine")
         dead = ["--host", "127.0.0.1", "--port", str(support.free_port())]
@@ -1124,7 +1127,6 @@ class AgentFirst(CliCase):
         cases = (["--json"], ["--json", "no-such-command"], ["no-such-command", "--json"],
                  ["ls", "--no-such-flag", "--json"], ["--json", "mv", "/only-one"], ["send", "--json"],
                  ["--json", "settings"], ["--json", "settings", "set"], ["--json", "ls", "--port", "eighty"],
-                 ["--json", "send", "--via", "carrier-pigeon", str(self.local)],
                  ["--json", "send", "--overwrite", "--skip-existing", str(self.local)])
         for argv in cases:
             result = support.run_cli(argv)
@@ -1151,7 +1153,9 @@ class AgentFirst(CliCase):
         removed = (["sync", str(self.tmp), "/Books"], ["sync", "--dry-run", str(self.tmp), "/Books"],
                    ["backup", "--to", str(self.tmp / "b")], ["convert", str(self.local)],
                    ["firmware"], ["firmware", "latest"], ["firmware", "download"],
-                   ["firmware", "push", str(self.local)], ["send", "--epub", str(self.local)])
+                   ["firmware", "push", str(self.local)], ["send", "--epub", str(self.local)],
+                   ["send", "--via", "ws", str(self.local)], ["send", "--via", "http", str(self.local)],
+                   ["--ws-port", "81", "info"], ["info", "--ws-port", "81"])
         for argv in removed:
             human = self.cli(*argv)
             self.assertEqual((human.code, human.out), (2, ""), argv)
@@ -1161,7 +1165,7 @@ class AgentFirst(CliCase):
         self.assertEqual(self.dev.tree(), ["/Books/", "/Books/Sub/", "/Books/Sub/b.txt", "/Books/a.epub", "/note.txt"])
         import xpoint
         import importlib
-        for module in ("sync", "convert", "firmware"):
+        for module in ("sync", "convert", "firmware", "ws"):
             with self.assertRaises(ImportError, msg=module):
                 importlib.import_module("xpoint." + module)
         self.assertEqual(xpoint.__version__, "0.1.0")
@@ -1179,7 +1183,7 @@ class AgentFirst(CliCase):
             for command in COMMANDS:
                 self.assertRegex(result.out, r"(?m)^\s+%s\b|[{,]%s[,}]" % (command, command),
                                  "%s is missing from --help" % command)
-            for gone in ("sync", "backup", "convert", "firmware", "epub"):
+            for gone in ("sync", "backup", "convert", "firmware", "epub", "--ws-port", "websocket"):
                 self.assertNotIn(gone, result.out.lower())
 
     def test_each_subcommand_help_ends_with_one_example(self):
@@ -1193,7 +1197,7 @@ class AgentFirst(CliCase):
             words = lines[-1].split()
             self.assertTrue(all(word in words for word in argv), "the example shows this command: %r" % lines[-1])
             self.assertEqual(len([line for line in lines if line.startswith("Example: ")]), 1, argv)
-            for gone in ("--epub", "sync", "backup", "firmware push"):
+            for gone in ("--epub", "sync", "backup", "firmware push", "--via", "--ws-port"):
                 self.assertNotIn(gone, result.out, argv)
         result = support.run_cli(["settings", "--help"])
         self.assertEqual(result.code, 0)

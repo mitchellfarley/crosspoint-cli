@@ -6,7 +6,6 @@ the quirks a client has to cope with:
 * ``GET /api/files`` answers ``200 []`` for a missing folder or a file
 * every upload failure is ``400`` and is only sent after the whole body
 * ``POST /delete`` answers ``500`` with a per-item reason list
-* WebSocket uploads never overwrite, one upload at a time for the device
 * WebDAV ``MOVE`` overwrites unless ``Overwrite: F`` is sent
 * ``POST /api/settings`` silently ignores unknown keys and bad values
 * names are matched case-insensitively, like FAT
@@ -15,8 +14,6 @@ Standard library only. Everything binds to 127.0.0.1 on ephemeral ports.
 """
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 import pathlib
@@ -37,7 +34,6 @@ CREDENTIAL_STORES = (
     "/.crosspoint/koreader.json",
 )
 FAKE_DATE = "Thu, 01 Jan 2024 00:00:00 GMT"
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DAV_METHODS = (
     "OPTIONS", "PROPFIND", "GET", "HEAD", "PUT", "DELETE", "MKCOL", "MOVE",
     "COPY", "LOCK", "UNLOCK",
@@ -1102,7 +1098,7 @@ class MockDevice:
                  firmware_family: str = "crosspoint", mode: str = "STA",
                  show_hidden: bool = False,
                  settings: Optional[List[Dict[str, Any]]] = None,
-                 enable_ws: bool = True, enable_udp: bool = True,
+                 enable_udp: bool = True,
                  hostname: str = "CrossPoint-Reader-A1B2C3D4E5F6",
                  serial: str = "Not found") -> None:
         self._owns_root = root is None
@@ -1121,10 +1117,8 @@ class MockDevice:
                     setting["value"] = 1
         self._force_show_hidden = show_hidden
         self.secrets: Dict[str, str] = {}
-        self.enable_ws = enable_ws
         self.enable_udp = enable_udp
         self.port = 0
-        self.ws_port = 0
         self.udp_port = 0
 
         # Observability for tests.
@@ -1132,14 +1126,10 @@ class MockDevice:
         self.request_headers: List[Tuple[str, str, Dict[str, str]]] = []
         self.settings_posts: List[Dict[str, Any]] = []
         self.staged_paths: List[str] = []
-        self.ws_messages: List[Tuple[int, bytes]] = []
-        self.ws_unmasked_frames = 0
-        self.ws_pongs: List[bytes] = []
-        self.ws_handshakes: List[Dict[str, str]] = []
         self.udp_datagrams: List[bytes] = []
         self.max_concurrency = 0
         self.status_override: Optional[Any] = None
-        #: things a real device (Arduino WebServer / WebSockets library) would
+        #: things a real device (Arduino WebServer) would
         #: choke on, noticed while serving; a well-behaved client leaves it empty
         self.protocol_violations: List[str] = []
 
@@ -1154,9 +1144,6 @@ class MockDevice:
         self._httpd: Optional[_HttpServer] = None
         self._threads: List[threading.Thread] = []
         self._stop = threading.Event()
-        self._ws_listen: Optional[socket.socket] = None
-        self._ws_conns: List[socket.socket] = []
-        self._ws_upload: Optional[Dict[str, Any]] = None
         self._udp_sock: Optional[socket.socket] = None
         self._started = False
 
@@ -1175,18 +1162,6 @@ class MockDevice:
                                   name="mock-http", daemon=True)
         thread.start()
         self._threads.append(thread)
-        if self.enable_ws:
-            self._ws_listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._ws_listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._ws_listen.bind((self.host, 0))
-            self._ws_listen.listen(8)
-            self._ws_listen.settimeout(0.03)
-            self.ws_port = self._ws_listen.getsockname()[1]
-            thread = threading.Thread(target=self._ws_accept_loop, name="mock-ws", daemon=True)
-            thread.start()
-            self._threads.append(thread)
-        else:
-            self.ws_port = self._unused_port()
         if self.enable_udp:
             self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._udp_sock.bind((self.host, 0))
@@ -1207,38 +1182,18 @@ class MockDevice:
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
-        with self._state_lock:
-            conns = list(self._ws_conns)
-        for conn in conns:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                conn.close()
-            except OSError:
-                pass
         self._wake_listeners()
         for thread in self._threads:
             thread.join(timeout=3)
         self._threads = []
-        if self._ws_listen is not None:
-            self._ws_listen.close()
-            self._ws_listen = None
         if self._udp_sock is not None:
             self._udp_sock.close()
             self._udp_sock = None
-        self._abort_ws_upload(None)
         if self._owns_root:
             shutil.rmtree(self.root, ignore_errors=True)
 
     def _wake_listeners(self) -> None:
-        """Nudge the accept/recv loops so stop() does not wait for a timeout."""
-        if self._ws_listen is not None:
-            try:
-                socket.create_connection((self.host, self.ws_port), timeout=1).close()
-            except OSError:
-                pass
+        """Nudge the UDP loop so stop() does not wait for a timeout."""
         if self._udp_sock is not None:
             waker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
@@ -1253,15 +1208,6 @@ class MockDevice:
 
     def __exit__(self, *exc: Any) -> None:
         self.stop()
-
-    @staticmethod
-    def _unused_port() -> int:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            probe.bind(("127.0.0.1", 0))
-            return probe.getsockname()[1]
-        finally:
-            probe.close()
 
     # ---- fault injection ------------------------------------------------------
     def fail_next(self, method: str, path_prefix: str, status: int, body: str = "", *, times: int = 1) -> None:
@@ -1418,304 +1364,12 @@ class MockDevice:
                 return
             self.udp_datagrams.append(data)
             if data == b"hello":
-                reply = "crosspoint (on %s);%d" % (self.hostname, self.ws_port)
+                # 81 is the reader's WebSocket port; xpoint parses and ignores it
+                reply = "crosspoint (on %s);81" % self.hostname
                 try:
                     sock.sendto(reply.encode("utf-8"), addr)
                 except OSError:
                     pass
-
-    # ---- WebSocket upload server ----------------------------------------------
-    def _ws_accept_loop(self) -> None:
-        listener = self._ws_listen
-        assert listener is not None
-        while not self._stop.is_set():
-            try:
-                conn, _addr = listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            if self._stop.is_set():
-                conn.close()
-                return
-            thread = threading.Thread(target=self._ws_serve, args=(conn,), name="mock-ws-conn", daemon=True)
-            thread.start()
-
-    @staticmethod
-    def _recv_exact(conn: socket.socket, count: int) -> bytes:
-        chunks: List[bytes] = []
-        got = 0
-        while got < count:
-            piece = conn.recv(min(65536, count - got))
-            if not piece:
-                raise ConnectionError("peer closed")
-            chunks.append(piece)
-            got += len(piece)
-        return b"".join(chunks)
-
-    @staticmethod
-    def _ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
-        head = bytes([(0x80 if fin else 0) | opcode])
-        size = len(payload)
-        if size < 126:
-            head += bytes([size])
-        elif size < 65536:
-            head += bytes([126]) + struct.pack("!H", size)
-        else:
-            head += bytes([127]) + struct.pack("!Q", size)
-        return head + payload
-
-    def _ws_send(self, conn: socket.socket, opcode: int, payload: bytes) -> None:
-        conn.sendall(self._ws_frame(opcode, payload))
-
-    def _ws_text(self, conn: socket.socket, text: str) -> None:
-        self._ws_send(conn, 1, text.encode("utf-8"))
-
-    def ws_broadcast(self, opcode: int, payload: bytes, *, fragments: int = 1) -> int:
-        """Test hook: push a frame (or a fragmented message) to every client."""
-        with self._state_lock:
-            conns = list(self._ws_conns)
-        for conn in conns:
-            if fragments <= 1:
-                conn.sendall(self._ws_frame(opcode, payload))
-                continue
-            step = max(1, -(-len(payload) // fragments))
-            pieces = [payload[i:i + step] for i in range(0, len(payload), step)] or [b""]
-            for index, piece in enumerate(pieces):
-                conn.sendall(self._ws_frame(opcode if index == 0 else 0, piece,
-                                            fin=(index == len(pieces) - 1)))
-        return len(conns)
-
-    def ws_connection_count(self) -> int:
-        with self._state_lock:
-            return len(self._ws_conns)
-
-    def ws_upload_active(self) -> bool:
-        with self._state_lock:
-            return self._ws_upload is not None
-
-    def _ws_serve(self, conn: socket.socket) -> None:
-        conn.settimeout(15)
-        registered = False
-        try:
-            with self._state_lock:
-                if len(self._ws_conns) >= 2:
-                    # A third connection is closed without a reply.
-                    return
-                self._ws_conns.append(conn)
-                registered = True
-            raw = b""
-            while b"\r\n\r\n" not in raw:
-                piece = conn.recv(4096)
-                if not piece:
-                    return
-                raw += piece
-                if len(raw) > 65536:
-                    return
-            head, _sep, rest = raw.partition(b"\r\n\r\n")
-            lines = head.decode("latin-1").split("\r\n")
-            headers = {}
-            for line in lines[1:]:
-                name, _colon, value = line.partition(":")
-                headers[name.strip().lower()] = value.strip()
-            headers[":request-line"] = lines[0]
-            self.ws_handshakes.append(headers)
-            key = headers.get("sec-websocket-key")
-            if (not lines[0].startswith("GET ") or key is None
-                    or headers.get("upgrade", "").lower() != "websocket"
-                    or headers.get("sec-websocket-version") != "13"):
-                conn.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                return
-            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
-            conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                          "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
-            self._ws_messages_loop(conn, rest)
-        except (OSError, ConnectionError):
-            pass
-        finally:
-            self._abort_ws_upload(conn)
-            if registered:
-                with self._state_lock:
-                    if conn in self._ws_conns:
-                        self._ws_conns.remove(conn)
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-    def _ws_messages_loop(self, conn: socket.socket, pending: bytes) -> None:
-        buffer = bytearray(pending)
-
-        def take(count: int) -> bytes:
-            while len(buffer) < count:
-                piece = conn.recv(65536)
-                if not piece:
-                    raise ConnectionError("peer closed")
-                buffer.extend(piece)
-            data = bytes(buffer[:count])
-            del buffer[:count]
-            return data
-
-        message_opcode = 0
-        message = bytearray()
-        while not self._stop.is_set():
-            first, second = take(2)
-            fin = bool(first & 0x80)
-            opcode = first & 0x0F
-            masked = bool(second & 0x80)
-            size = second & 0x7F
-            if size == 126:
-                size = struct.unpack("!H", take(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", take(8))[0]
-            if not masked:
-                # RFC 6455: a server must fail the connection on unmasked frames.
-                self.ws_unmasked_frames += 1
-                self._ws_send(conn, 8, struct.pack("!H", 1002))
-                return
-            mask = take(4)
-            payload = take(size)
-            if size:
-                key = (mask * (size // 4 + 1))[:size]
-                payload = (int.from_bytes(payload, "big") ^ int.from_bytes(key, "big")).to_bytes(size, "big")
-            if opcode == 8:
-                try:
-                    self._ws_send(conn, 8, bytes(payload[:2]))
-                except OSError:
-                    pass
-                return
-            if opcode == 9:
-                self._ws_send(conn, 10, bytes(payload))
-                continue
-            if opcode == 10:
-                self.ws_pongs.append(bytes(payload))
-                continue
-            if opcode in (1, 2):
-                message_opcode = opcode
-                message = bytearray(payload)
-            elif opcode == 0:
-                message.extend(payload)
-            if not fin:
-                continue
-            data = bytes(message)
-            self.ws_messages.append((message_opcode, data))
-            if message_opcode == 1:
-                self._ws_on_text(conn, data.decode("utf-8", "replace"))
-            else:
-                if not self._ws_on_binary(conn, data):
-                    return
-
-    def _abort_ws_upload(self, conn: Optional[socket.socket]) -> None:
-        """Delete the unfinished upload owned by conn (or any, when None)."""
-        with self._state_lock:
-            upload = self._ws_upload
-            if upload is None or (conn is not None and upload["conn"] is not conn):
-                return
-            self._ws_upload = None
-        try:
-            upload["fh"].close()
-        except OSError:
-            pass
-        try:
-            os.unlink(upload["real"])
-        except OSError:
-            pass
-
-    def _ws_on_text(self, conn: socket.socket, text: str) -> None:
-        if not text.startswith("START:"):
-            return
-        self.requests.append(("WS", text))
-        with self._state_lock:
-            busy = self._ws_upload is not None
-        if busy:
-            self._ws_text(conn, "ERROR:Upload already in progress")
-            return
-        rest = text[len("START:"):]
-        first = rest.find(":")
-        second = rest.find(":", first + 1) if first >= 0 else -1
-        if first < 0 or second < 0:
-            self._ws_text(conn, "ERROR:Invalid START format")
-            return
-        filename = rest[:first]
-        size_token = rest[first + 1:second]
-        folder = normalize_web_path(rest[second + 1:])
-        if not safe_file_name(filename):
-            self._ws_text(conn, "ERROR:Invalid file name")
-            return
-        if not re.match(r"^\+?\d+$", size_token):
-            self._ws_text(conn, "ERROR:Invalid START format")
-            return
-        size = int(size_token)
-        target = normalize_web_path(folder + "/" + filename)
-        if is_credential_store(target):
-            self._ws_text(conn, "ERROR:Cannot write protected items")
-            return
-        try:
-            real, exists = self._locate(target)
-            parent_real, parent_exists = self._locate(folder)
-        except ValueError:
-            self._ws_text(conn, "ERROR:Failed to create file")
-            return
-        if exists:
-            self._ws_text(conn, "ERROR:File already exists: %s" % filename)
-            return
-        if not parent_exists or not parent_real.is_dir():
-            self._ws_text(conn, "ERROR:Failed to create file")
-            return
-        try:
-            handle = open(real, "wb")
-        except OSError:
-            self._ws_text(conn, "ERROR:Failed to create file")
-            return
-        if size == 0:
-            handle.close()
-            self._ws_text(conn, "DONE")
-            return
-        with self._state_lock:
-            self._ws_upload = {"conn": conn, "fh": handle, "real": real, "size": size,
-                               "received": 0, "reported": 0, "drop": None}
-            drop, self._drop_upload_after = self._drop_upload_after, None
-            self._ws_upload["drop"] = drop
-        self._ws_text(conn, "READY")
-
-    def _ws_on_binary(self, conn: socket.socket, data: bytes) -> bool:
-        """Handle one binary message. False means: drop this connection."""
-        with self._state_lock:
-            upload = self._ws_upload
-            mine = upload is not None and upload["conn"] is conn
-        if not mine or upload is None:
-            self._ws_text(conn, "ERROR:No upload in progress")
-            return True
-        if len(data) > 16384:
-            self.protocol_violations.append(
-                "WebSocket upload frame of %d bytes (library limit is 16 KiB)" % len(data))
-        if upload["received"] + len(data) > upload["size"]:
-            self._abort_ws_upload(conn)
-            self._ws_text(conn, "ERROR:Upload overflow")
-            return True
-        if self._disk_full:
-            self._abort_ws_upload(conn)
-            self._ws_text(conn, "ERROR:Write failed - disk full?")
-            return True
-        upload["fh"].write(data)
-        upload["received"] += len(data)
-        if upload["drop"] is not None and upload["received"] >= upload["drop"]:
-            self._abort_ws_upload(conn)
-            try:
-                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            except OSError:
-                pass
-            return False
-        done = upload["received"] == upload["size"]
-        if done or upload["received"] - upload["reported"] >= 65536:
-            upload["reported"] = upload["received"]
-            self._ws_text(conn, "PROGRESS:%d:%d" % (upload["received"], upload["size"]))
-        if done:
-            upload["fh"].close()
-            with self._state_lock:
-                self._ws_upload = None
-            self._ws_text(conn, "DONE")
-        return True
 
 
 if __name__ == "__main__":  # manual poking: python tests/mock_device.py
@@ -1724,7 +1378,6 @@ if __name__ == "__main__":  # manual poking: python tests/mock_device.py
     with MockDevice() as mock:
         mock.add_file("/Books/Example.epub", b"not really an epub")
         print("HTTP  http://%s:%d/api/status" % (mock.host, mock.port))
-        print("WS    ws://%s:%d/" % (mock.host, mock.ws_port))
         print("UDP   %s:%d" % (mock.host, mock.udp_port))
         print("SD    %s" % mock.root)
         try:

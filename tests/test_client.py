@@ -20,12 +20,24 @@ ODD_NAME = "A & B + C #1 100% (é書).epub"
 
 
 class Construction(unittest.TestCase):
-    def test_ws_port_defaults(self):
+    def test_port_default(self):
         self.assertEqual(DeviceClient("192.0.2.1").port, 80)
-        self.assertEqual(DeviceClient("192.0.2.1").ws_port, 81)
-        self.assertEqual(DeviceClient("192.0.2.1", port=8080).ws_port, 8081)
-        self.assertEqual(DeviceClient("192.0.2.1", port=8080, ws_port=9000).ws_port, 9000)
+        self.assertEqual(DeviceClient("192.0.2.1", port=8080).port, 8080)
         self.assertEqual(DeviceClient("192.0.2.1").host, "192.0.2.1")
+
+    def test_there_is_no_websocket_upload_path(self):
+        """Architecture section 16.8: HTTP POST /upload is the only way in."""
+        import importlib
+        import inspect
+        self.assertFalse(hasattr(DeviceClient("192.0.2.1"), "ws_port"))
+        self.assertFalse(hasattr(client_mod, "DEFAULT_WS_PORT"))
+        with self.assertRaises(TypeError):
+            DeviceClient("192.0.2.1", ws_port=81)
+        for method in (DeviceClient.upload_file, DeviceClient.upload_bytes):
+            self.assertNotIn("via", inspect.signature(method).parameters, method.__name__)
+        with self.assertRaises(ImportError):
+            importlib.import_module("xpoint.ws")
+        self.assertFalse(hasattr(errors, "WebSocketError"))
 
     def test_context_manager(self):
         with DeviceClient("192.0.2.1") as c:
@@ -331,7 +343,6 @@ class Upload(support.MockCase):
         self.assertTrue(posts[0].startswith("/upload?"), posts[0])
         self.assertIn("path=%2FBooks", posts[0])  # the folder travels in the URL
         self.assertNotIn("overwrite", posts[0])
-        self.assertEqual([m for (m, _p) in self.dev.requests if m == "WS"], [])
 
     def test_request_follows_the_wire_rules(self):
         self.client().upload_file(self.local, "/Books")
@@ -353,27 +364,22 @@ class Upload(support.MockCase):
 
     def test_empty_file(self):
         empty = self.write_local("empty.txt", b"")
-        for via in ("http", "ws"):
-            entry = self.client().upload_file(empty, "/Books", name="empty-%s.txt" % via, via=via)
-            self.assertEqual(entry.size, 0)
-            self.assertEqual(self.dev.read_file("/Books/empty-%s.txt" % via), b"")
+        entry = self.client().upload_file(empty, "/Books")
+        self.assertEqual(entry.size, 0)
+        self.assertEqual(self.dev.read_file("/Books/empty.txt"), b"")
 
     def test_progress(self):
-        for via in ("http", "ws"):
-            calls = []
-            self.client().upload_file(self.local, "/Books", name="p-%s.bin" % via, via=via,
-                                      progress=lambda d, t: calls.append((d, t)))
-            self.assertTrue(calls, via)
-            self.assertEqual(calls[-1], (50000, 50000), via)
+        calls = []
+        self.client().upload_file(self.local, "/Books", progress=lambda d, t: calls.append((d, t)))
+        self.assertTrue(calls)
+        self.assertEqual(calls[-1], (50000, 50000))
 
     def test_existing_file_is_refused_before_any_bytes_are_sent(self):
         self.dev.add_file("/Books/local book.epub", b"original")
-        for via in ("http", "ws"):
-            with self.assertRaises(errors.AlreadyExistsError):
-                self.client().upload_file(self.local, "/Books", via=via)
+        with self.assertRaises(errors.AlreadyExistsError):
+            self.client().upload_file(self.local, "/Books")
         self.assertEqual(self.dev.read_file("/Books/local book.epub"), b"original")
         self.assertEqual(self.dev.changing_requests(), [])
-        self.assertEqual(self.count("WS"), 0)
 
     def test_existing_file_matched_case_insensitively(self):
         self.dev.add_file("/Books/LOCAL BOOK.EPUB", b"original")
@@ -403,9 +409,8 @@ class Upload(support.MockCase):
         self.assertEqual(self.dev.changing_requests(), [])
 
     def test_missing_remote_folder(self):
-        for via in ("http", "ws"):
-            with self.assertRaises(errors.NotFoundError):
-                self.client().upload_file(self.local, "/Nope", via=via)
+        with self.assertRaises(errors.NotFoundError):
+            self.client().upload_file(self.local, "/Nope")
         self.assertEqual(self.dev.tree(), ["/Books/"])
 
     def test_local_problems(self):
@@ -421,46 +426,12 @@ class Upload(support.MockCase):
                 self.client().upload_file(self.local, "/Books", name=bad)
         self.assertEqual(self.dev.changing_requests(), [])
 
-    def test_bad_via(self):
-        with self.assertRaises((errors.UsageError, ValueError)):
-            self.client().upload_file(self.local, "/Books", via="carrier-pigeon")
-
-    def test_ws_happy_path(self):
-        entry = self.client().upload_file(self.local, "/Books", via="ws")
-        self.assertEqual(entry.size, 50000)
-        self.assertEqual(self.dev.read_file("/Books/local book.epub"), self.payload)
-        self.assertEqual([p for (m, p) in self.dev.requests if m == "WS"],
-                         ["START:local book.epub:50000:/Books"])
-        self.assertEqual(self.count("POST"), 0)
-        self.assertEqual(self.dev.ws_unmasked_frames, 0)
-
-    def test_ws_with_overwrite_of_existing_file_silently_uses_http(self):
-        self.dev.add_file("/Books/local book.epub", b"original")
-        self.client().upload_file(self.local, "/Books", via="ws", overwrite=True)
-        self.assertEqual(self.dev.read_file("/Books/local book.epub"), self.payload)
-        self.assertEqual(self.count("WS"), 0)
-        self.assertEqual(self.count("POST", "/upload"), 1)
-
-    def test_ws_server_down(self):
-        with support.MockDevice(enable_ws=False) as dev:
-            dev.add_dir("/Books")
-            c = DeviceClient("127.0.0.1", port=dev.port, ws_port=dev.ws_port)
-            with self.assertRaises(errors.DeviceUnreachableError):
-                c.upload_file(self.local, "/Books", via="ws")
-
     def test_dropped_http_upload_is_a_transfer_error_and_not_retried(self):
         self.dev.drop_next_upload(4096)
         with self.assertRaises(errors.TransferError):
             self.client().upload_file(self.local, "/Books")
         self.assertFalse(self.dev.exists("/Books/local book.epub"))
         self.assertEqual(self.count("POST", "/upload"), 1)
-
-    def test_dropped_ws_upload_is_a_transfer_error(self):
-        self.dev.drop_next_upload(8192)
-        with self.assertRaises(errors.TransferError):
-            self.client().upload_file(self.local, "/Books", via="ws")
-        self.assertFalse(self.dev.exists("/Books/local book.epub"))
-        self.assertEqual(self.count("WS"), 1)
 
     def test_disk_full(self):
         self.dev.set_disk_full(True)
@@ -469,9 +440,6 @@ class Upload(support.MockCase):
         self.assertEqual(ctx.exception.status, 400)
         self.assertIn("disk may be full", ctx.exception.device_message)
         self.assertNotIsInstance(ctx.exception, errors.AlreadyExistsError)
-        with self.assertRaises(errors.DeviceError) as ctx:
-            self.client().upload_file(self.local, "/Books", via="ws")
-        self.assertIsNone(ctx.exception.status)
         self.assertEqual(self.dev.tree(), ["/Books/"])
 
     def test_device_side_collision_message_maps_to_already_exists(self):
@@ -502,8 +470,6 @@ class Upload(support.MockCase):
             c.upload_bytes(b"again", "/Books", "note.txt")
         c.upload_bytes(b"again", "/Books", "note.txt", overwrite=True)
         self.assertEqual(self.dev.read_file("/Books/note.txt"), b"again")
-        c.upload_bytes(b"over websocket", "/Books", "ws.txt", via="ws")
-        self.assertEqual(self.dev.read_file("/Books/ws.txt"), b"over websocket")
         with self.assertRaises(errors.NotFoundError):
             c.upload_bytes(b"x", "/Nope", "a.txt")
 
