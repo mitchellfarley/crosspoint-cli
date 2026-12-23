@@ -116,6 +116,14 @@ folder. Without `--apply` it only prints the `xpoint` commands it would run.
 With `--delete` it also removes what is on the reader but not on the
 computer.
 
+Because `--delete` removes whatever is missing locally, a wrong local path
+would empty the folder on the reader. The script therefore stops, changing
+nothing, when `LOCAL_DIR` is not an existing folder, and when `--delete` is
+given but `LOCAL_DIR` holds no files (a mistyped path, or a drive that is not
+connected). If you really mean to empty the remote folder, add
+`--allow-empty`. A mistyped option such as `--aply` is an error, not a
+silent plan.
+
 ```sh
 python3 mirror.py ~/Books /Books                    # show the plan
 python3 mirror.py ~/Books /Books --apply            # upload new and changed files
@@ -127,14 +135,23 @@ python3 mirror.py ~/Books /Books --delete --apply   # exact mirror
 #!/usr/bin/env python3
 """Mirror a local folder's contents into a folder on the reader.
 
-Usage: mirror.py LOCAL_DIR REMOTE_DIR [--delete] [--apply]
-Without --apply it only prints the xpoint commands it would run.
+Without --apply it only prints the plan. With --delete it also removes
+what is on the reader but not in LOCAL_DIR.
 """
-import json, os, subprocess, sys
+import argparse, json, os, subprocess, sys
 
-args = [a for a in sys.argv[1:] if not a.startswith("--")]
-local_dir, remote_dir = args[0], "/" + args[1].strip("/")
-delete, apply = "--delete" in sys.argv, "--apply" in sys.argv
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("local_dir", metavar="LOCAL_DIR")
+parser.add_argument("remote_dir", metavar="REMOTE_DIR")
+parser.add_argument("--delete", action="store_true", help="also delete what is only on the reader")
+parser.add_argument("--apply", action="store_true", help="run the plan instead of printing it")
+parser.add_argument("--allow-empty", action="store_true",
+                    help="with --delete, accept a LOCAL_DIR that holds no files (this empties REMOTE_DIR)")
+args = parser.parse_args()  # an unknown or mistyped option is an error
+local_dir, remote_dir = args.local_dir, "/" + args.remote_dir.strip("/")
+
+if not os.path.isdir(local_dir):
+    sys.exit("Stopping: %r is not a folder on this computer. Nothing was changed." % local_dir)
 
 
 def xpoint(*argv):
@@ -147,7 +164,7 @@ if not listing["ok"] and listing["error"] != "not_found":
     sys.exit(listing["message"] + " " + listing["hint"])
 remote = {e["path"].lower(): e for e in listing.get("entries", [])}
 
-commands, wanted = [], set()
+commands, wanted, local_files = [], set(), 0
 for folder, subdirs, files in os.walk(local_dir):
     subdirs[:] = sorted(d for d in subdirs if not d.startswith("."))
     rel = os.path.relpath(folder, local_dir)
@@ -155,13 +172,18 @@ for folder, subdirs, files in os.walk(local_dir):
     wanted.add(target.lower())
     for name in sorted(f for f in files if not f.startswith(".")):
         path = os.path.join(folder, name)
+        local_files += 1
         there = remote.get((target.rstrip("/") + "/" + name).lower())
         wanted.add((target.rstrip("/") + "/" + name).lower())
         if there is None:
             commands.append(["send", "--to", target, path])
         elif there["size"] != os.path.getsize(path):  # sizes are all the reader reports
             commands.append(["send", "--to", target, "--overwrite", path])
-if delete:
+if args.delete:
+    if local_files == 0 and not args.allow_empty:
+        sys.exit("Stopping: %r holds no files, so --delete would remove everything under %s. "
+                 "Check the path (is a drive missing?). Nothing was changed. "
+                 "Pass --allow-empty if that really is what you want." % (local_dir, remote_dir))
     extra = [e for key, e in remote.items() if key not in wanted]
     # files first, then folders, deepest first
     extra.sort(key=lambda e: (e["is_dir"], -e["path"].count("/")))
@@ -169,11 +191,11 @@ if delete:
 
 for command in commands:
     print("xpoint " + " ".join(command))
-    if apply:
+    if args.apply:
         result = xpoint(*command)
         if not result["ok"]:
             sys.exit("%s: %s %s" % (result["error"], result["message"], result["hint"]))
-print("%d command(s) %s." % (len(commands), "run" if apply else "planned; add --apply to run them"))
+print("%d command(s) %s." % (len(commands), "run" if args.apply else "planned; add --apply to run them"))
 ```
 
 Notes:
