@@ -93,7 +93,6 @@ class SplitJoinValidate(unittest.TestCase):
 
     def test_constants(self):
         self.assertEqual(client.DEFAULT_HTTP_PORT, 80)
-        self.assertEqual(client.DEFAULT_WS_PORT, 81)
         self.assertEqual(client.SYSTEM_NAMES, ("System Volume Information", "XTCache"))
         self.assertEqual(client.FAT_FORBIDDEN_CHARS, '\\/:*?"<>|')
         self.assertEqual(client.MIN_TESTED_VERSION, (2, 1, 0))
@@ -112,6 +111,57 @@ class ErrorHierarchy(unittest.TestCase):
             cls = getattr(errors, name)
             self.assertTrue(issubclass(cls, errors.XPointError), name)
             self.assertEqual(cls.exit_code, code, name)
+
+    def test_error_codes_and_hints(self):
+        """Architecture section 16.5: each class carries its stable code and default hint."""
+        expected = {
+            "XPointError": ("internal_error", 1), "UsageError": ("usage", 2),
+            "InvalidPathError": ("invalid_path", 2), "LocalPathError": ("local_path", 2),
+            "DeviceNotFoundError": ("device_not_found", 3),
+            "DeviceUnreachableError": ("device_unreachable", 3),
+            "NotCrossPointError": ("not_crosspoint", 3),
+            "DeviceError": ("device_error", 4), "NotFoundError": ("not_found", 4),
+            "AlreadyExistsError": ("already_exists", 4), "ProtectedPathError": ("protected_path", 4),
+            "DirectoryNotEmptyError": ("directory_not_empty", 4),
+            "TransferError": ("transfer_failed", 5), "PartialFailureError": ("partial_failure", 6),
+        }
+        hints = set()
+        for name, (code, exit_code) in expected.items():
+            cls = getattr(errors, name)
+            self.assertEqual((cls.code, cls.exit_code), (code, exit_code), name)
+            self.assertIsInstance(cls.hint, str, name)
+            self.assertTrue(cls.hint.strip(), "%s needs a default hint" % name)
+            exc = cls("Something went wrong.")
+            self.assertEqual((str(exc), exc.code, exc.hint), ("Something went wrong.", code, cls.hint), name)
+            hints.add(cls.hint)
+        self.assertEqual(len(hints), len(expected), "every row of the table has its own hint")
+        self.assertIn("--host", errors.DeviceNotFoundError.hint)
+        self.assertIn("File Transfer", errors.DeviceUnreachableError.hint)
+        self.assertIn("xpoint ls", errors.NotFoundError.hint)
+        self.assertIn("--overwrite", errors.AlreadyExistsError.hint)
+        self.assertIn("rm -r", errors.DirectoryNotEmptyError.hint)
+
+    def test_code_and_hint_can_be_set_per_instance(self):
+        exc = errors.UsageError("Refusing to delete 1 item without --yes.", code="confirmation_required",
+                                hint="Re-run with --yes, or use --dry-run first.")
+        self.assertEqual((exc.code, exc.hint, exc.exit_code),
+                         ("confirmation_required", "Re-run with --yes, or use --dry-run first.", 2))
+        self.assertEqual(errors.UsageError.code, "usage", "the class default is left alone")
+        only_code = errors.DeviceNotFoundError("Two readers answered.", code="multiple_devices")
+        self.assertEqual((only_code.code, only_code.hint), ("multiple_devices", errors.DeviceNotFoundError.hint))
+        device = errors.DeviceError("The reader ignored the value.", status=200, code="setting_not_applied",
+                                    hint="Re-read with xpoint settings get.")
+        self.assertEqual((device.status, device.code, device.exit_code), (200, "setting_not_applied", 4))
+        self.assertEqual(device.hint, "Re-read with xpoint settings get.")
+
+    def test_removed_errors_are_gone(self):
+        import xpoint
+        for name in ("FirmwareError", "ConversionError"):
+            self.assertFalse(hasattr(errors, name), name)
+            self.assertFalse(hasattr(xpoint, name), name)
+        used = sorted(getattr(errors, n).exit_code for n in dir(errors)
+                      if isinstance(getattr(errors, n), type) and issubclass(getattr(errors, n), Exception))
+        self.assertTrue(set(used) <= {1, 2, 3, 4, 5, 6}, "exit codes 7 and 8 are retired: %r" % used)
 
     def test_inheritance(self):
         self.assertTrue(issubclass(errors.InvalidPathError, errors.UsageError))

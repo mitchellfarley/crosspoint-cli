@@ -475,7 +475,7 @@ class FaultsAndConcurrency(RawCase):
         sock.settimeout(2)
         sock.sendto(b"hello", ("127.0.0.1", self.dev.udp_port))
         data, addr = sock.recvfrom(100)
-        self.assertEqual(data.decode(), "crosspoint (on CrossPoint-Reader-A1B2C3D4E5F6);%d" % self.dev.ws_port)
+        self.assertEqual(data.decode(), "crosspoint (on CrossPoint-Reader-A1B2C3D4E5F6);81")
 
     def test_stop_removes_the_temp_card(self):
         dev = support.MockDevice().start()
