@@ -1273,6 +1273,11 @@ class MockDevice:
             self._faults.append({"method": method.upper(), "prefix": path_prefix,
                                  "status": status, "body": body, "times": times})
 
+    def clear_faults(self) -> None:
+        """Forget every fault from fail_next() that has not been used up."""
+        with self._state_lock:
+            del self._faults[:]
+
     def truncate_next_download(self, after_bytes: int) -> None:
         with self._state_lock:
             self._truncate_after = after_bytes
