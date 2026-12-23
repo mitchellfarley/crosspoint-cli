@@ -83,11 +83,12 @@ xpoint settings set --json [--dry-run] KEY=VALUE...
   `DIR/<folder name>/...`. Hidden local files are skipped and reported.
 - `pull` skips, and reports under `skipped`, names that are unsafe to create
   on a computer (leading dot, trailing dot or space, Windows device names,
-  control characters). It fails an item with `local_path` if `<name>.part`
-  already exists locally.
+  control characters).
 - `pull --to` defaults to the current folder; always give a new, empty one. Pulling `/` puts the card's
   contents straight into `DIR`.
 - `rm` without `-r` deletes files and empty folders only.
+- `mv`: a trailing `/` on DST means "into this folder". A rename that only
+  changes letter case is refused; rename via another name in two steps.
 - `settings set`: toggles take `on`/`off`; choices take the option label or
   its index from 0; numbers must be within `min`..`max`. Run
   `settings list` first: keys differ between readers.

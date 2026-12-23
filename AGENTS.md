@@ -89,7 +89,7 @@ Global options, accepted before or after the command: `--host HOST`,
 | `xpoint send [--to DIR] [--overwrite \| --skip-existing] [--dry-run] SRC...` | Upload files and folders. `--to` defaults to `/` and is created if missing. A folder is sent as `DIR/<folder name>/...`. | yes |
 | `xpoint pull [--to DIR] [--overwrite \| --skip-existing] [--dry-run] REMOTE...` | Download files and folders. `--to` defaults to the current folder; always give a new, empty one. A folder arrives as `DIR/<folder name>/...`; pulling `/` puts the card's contents straight into `DIR`. | no |
 | `xpoint rm [-r] [-y] [--dry-run] PATH...` | Delete files and empty folders; `-r` (`--recursive`) deletes a folder with its contents. Needs `-y` (`--yes`). | yes |
-| `xpoint mv [--dry-run] SRC DST` | Move or rename a file or folder. If `DST` is an existing folder the item moves into it; otherwise `DST` is the new full path and its parent must exist. | yes |
+| `xpoint mv [--dry-run] SRC DST` | Move or rename a file or folder. If `DST` is an existing folder the item moves into it; otherwise `DST` is the new full path and its parent must exist. A trailing `/` on `DST` always means "into this folder" (`not_found` if it does not exist). A rename that only changes letter case is refused (`usage`); go through another name in two steps. | yes |
 | `xpoint mkdir [-p] [--dry-run] PATH...` | Create folders. `-p` (`--parents`) creates parents and accepts existing folders. | yes |
 | `xpoint settings list` | Every setting with its type and allowed values. | no |
 | `xpoint settings get [KEY...]` | Current values (all settings when no key is given). | no |
@@ -134,10 +134,13 @@ Details:
   Windows device names such as `CON` or `NUL`, and names containing control
   or direction-reversing characters. Tell the user which files were left
   behind.
-- `pull` fails an item with `local_path` when `<name>.part` already exists
-  in the target folder; `--overwrite` does not cover it. Another reason to
-  pull into a new, empty folder.
+- `send` and `pull`: if two items of one command would land on the same
+  destination, both fail before anything is transferred (`usage` for
+  `send`, `local_path` for `pull`). `--overwrite` only replaces files that
+  existed before the command started.
 - `mv`: `method` is `rename`, `move` or `dav_move`; you can ignore it.
+- `rm`: if the reader stops answering part-way, the remaining paths appear
+  under `failed` as not attempted. Check with `ls` before running it again.
 - `mkdir`: `created` and `existing` list only the paths you named, not
   parents made by `-p`.
 - `settings set` adds `"changed":[{"key":"sleepScreen","old":0,"new":3}]`
