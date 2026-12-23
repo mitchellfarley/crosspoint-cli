@@ -13,9 +13,9 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .client import DEFAULT_WS_PORT, DeviceClient, DeviceStatus
+from .client import DeviceClient, DeviceStatus
 from .errors import XPointError
 
 __all__ = [
@@ -43,7 +43,6 @@ class DiscoveredDevice:
 
     host: str                       # IP address to connect to
     hostname: Optional[str]         # name from the UDP reply, if any
-    ws_port: int                    # from the UDP reply, else 81
     source: str                     # "udp" | "mdns" | "hotspot"
     status: Optional[DeviceStatus]  # filled when verify=True
 
@@ -51,7 +50,6 @@ class DiscoveredDevice:
         return {
             "host": self.host,
             "hostname": self.hostname,
-            "ws_port": self.ws_port,
             "source": self.source,
             "status": self.status.to_dict() if self.status is not None else None,
         }
@@ -78,16 +76,17 @@ def _local_broadcast() -> Optional[str]:
     return ".".join(parts[:3] + ["255"])
 
 
-def _parse_reply(data: bytes) -> Optional[tuple]:
-    """Parse ``crosspoint (on <hostname>);<wsPort>`` into (hostname, ws_port)."""
+def _parse_reply(data: bytes) -> Optional[Tuple[Optional[str]]]:
+    """Parse ``crosspoint (on <hostname>);<port>`` into ``(hostname,)``.
+
+    The trailing number is the reader's WebSocket port; it must be there for
+    the reply to count, but xpoint does not use it.
+    """
     text = data.decode("utf-8", errors="replace").strip("\x00\r\n")
     match = _REPLY_RE.match(text)
     if not match:
         return None
-    port = int(match.group(2))
-    if not 0 < port < 65536:
-        return None
-    return match.group(1) or None, port
+    return (match.group(1) or None,)
 
 
 def udp_discover(
@@ -159,8 +158,7 @@ def udp_discover(
                 continue
             host = sender[0]
             if host not in found:
-                found[host] = DiscoveredDevice(host=host, hostname=parsed[0], ws_port=parsed[1],
-                                               source="udp", status=None)
+                found[host] = DiscoveredDevice(host=host, hostname=parsed[0], source="udp", status=None)
     finally:
         sock.close()
     return list(found.values())
@@ -236,8 +234,7 @@ def discover(
             if status is None:
                 return
             candidate = DiscoveredDevice(host=candidate.host, hostname=candidate.hostname,
-                                         ws_port=candidate.ws_port, source=candidate.source,
-                                         status=status)
+                                         source=candidate.source, status=status)
         results.append(candidate)
 
     for device in udp_discover(min(2.5, timeout), port=udp_port, addresses=udp_addresses):
@@ -245,12 +242,10 @@ def discover(
     if try_mdns:
         address = resolve_mdns(MDNS_NAME, min(2.0, timeout))
         if address:
-            consider(DiscoveredDevice(host=address, hostname=None, ws_port=DEFAULT_WS_PORT,
-                                      source="mdns", status=None))
+            consider(DiscoveredDevice(host=address, hostname=None, source="mdns", status=None))
     if try_hotspot and not results:
         if verify:
-            consider(DiscoveredDevice(host=HOTSPOT_IP, hostname=None, ws_port=DEFAULT_WS_PORT,
-                                      source="hotspot", status=None))
+            consider(DiscoveredDevice(host=HOTSPOT_IP, hostname=None, source="hotspot", status=None))
         # Without verification the hotspot address is only a guess, so it is
         # not reported as a found device.
     return results
