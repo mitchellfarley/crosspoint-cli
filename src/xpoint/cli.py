@@ -1018,8 +1018,16 @@ def _cmd_mv(ctx: _Context) -> None:
     target = join_remote(target_parent, target_name)
     ctx.result.update(source=source.path, destination=target)
 
-    if target.lower() == source.path.lower() and target != source.path and not source.is_dir:
-        pass        # only the letter case changes: let the reader decide
+    if target.lower() == source.path.lower() and target != source.path:
+        # The card ignores letter case, so the reader finds the item itself
+        # under the new name and answers "already exists".
+        _, middle = split_remote(source.path)
+        middle = join_remote(src_parent, "tmp-" + middle)
+        raise UsageError(
+            "The reader cannot rename %s to %s in one step: the two names differ only in "
+            "letter case, which the SD card ignores. Nothing was changed." % (source.path, target),
+            hint="Rename in two steps through another name: xpoint mv %s %s, then xpoint mv %s %s."
+                 % (source.path, middle, middle, target))
     elif target.lower() == source.path.lower():
         raise UsageError("%s is already there: the source and the destination are the same."
                          % source.path)
