@@ -141,6 +141,13 @@ def _print(line: str, stream: Any) -> None:
         print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
 
 
+def _print_traceback() -> None:
+    """The current traceback for -v, line by line through _print: the text of
+    an error can quote the reader."""
+    for line in traceback.format_exc().splitlines():
+        _print(line, sys.stderr)
+
+
 # Limits for walking the reader's folders. A real FAT card cannot hold paths
 # this deep or this long; a listing that claims otherwise is broken or hostile.
 _MAX_WALK_DEPTH = 32
@@ -1589,7 +1596,7 @@ def _run(arguments: List[str]) -> int:
         return failed or 0
     except XPointError as exc:
         if ctx.verbose:
-            traceback.print_exc(file=sys.stderr)
+            _print_traceback()
         return _fail(ctx, exc.code, str(exc), exc.hint, exc.exit_code)
     except KeyboardInterrupt:
         return _fail(ctx, "interrupted", "Interrupted.",
@@ -1599,7 +1606,7 @@ def _run(arguments: List[str]) -> int:
     except (RecursionError, OverflowError) as exc:
         # Only a reply from the reader can nest this deep or hold such a number.
         if ctx.verbose:
-            traceback.print_exc(file=sys.stderr)
+            _print_traceback()
         return _fail(ctx, DeviceError.code,
                      "The reader sent a reply xpoint could not make sense of (%s)."
                      % type(exc).__name__,
@@ -1607,6 +1614,6 @@ def _run(arguments: List[str]) -> int:
                      DeviceError.exit_code)
     except Exception as exc:  # noqa: BLE001 - the contract asks for a catch-all
         if ctx.verbose:
-            traceback.print_exc(file=sys.stderr)
+            _print_traceback()
         return _fail(ctx, "internal_error", "Unexpected error: %s" % (exc or type(exc).__name__),
                      "Re-run with -v and report the traceback.", 1)
