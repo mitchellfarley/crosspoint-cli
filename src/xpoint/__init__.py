@@ -10,12 +10,10 @@ __version__ = "0.1.0"   # must stay above the imports below (they read it)
 
 from .errors import (  # noqa: E402
     AlreadyExistsError,
-    ConversionError,
     DeviceError,
     DeviceNotFoundError,
     DeviceUnreachableError,
     DirectoryNotEmptyError,
-    FirmwareError,
     InvalidPathError,
     LocalPathError,
     NotCrossPointError,
@@ -48,6 +46,4 @@ __all__ = [
     "DirectoryNotEmptyError",
     "TransferError",
     "PartialFailureError",
-    "FirmwareError",
-    "ConversionError",
 ]
