@@ -70,7 +70,7 @@ class UdpDiscover(support.MockCase):
         self.assertIsInstance(device, DiscoveredDevice)
         self.assertEqual(device.host, "127.0.0.1")  # the reply's source address
         self.assertEqual(device.hostname, "CrossPoint-Reader-A1B2C3D4E5F6")
-        self.assertEqual(device.ws_port, self.dev.ws_port)
+        self.assertFalse(hasattr(device, "ws_port"), "the port in the reply is parsed and ignored")
         self.assertEqual(device.source, "udp")
         self.assertIsNone(device.status)
 
@@ -87,7 +87,7 @@ class UdpDiscover(support.MockCase):
         doc = discovery.udp_discover(0.15, port=self.dev.udp_port, addresses=["127.0.0.1"])[0].to_dict()
         self.assertEqual(doc["host"], "127.0.0.1")
         self.assertEqual(doc["hostname"], "CrossPoint-Reader-A1B2C3D4E5F6")
-        self.assertEqual(doc["ws_port"], self.dev.ws_port)
+        self.assertNotIn("ws_port", doc)
         self.assertEqual(doc["source"], "udp")
         self.assertIn("status", doc)
         self.assertIsNone(doc["status"])
@@ -101,12 +101,11 @@ class UdpReplies(support.TempDirCase):
 
     def test_reply_parsing(self):
         found = self.discover(b"crosspoint (on My (odd) Host; v2);8181")
-        self.assertEqual([(d.host, d.hostname, d.ws_port) for d in found],
-                         [("127.0.0.1", "My (odd) Host; v2", 8181)])
+        self.assertEqual([(d.host, d.hostname) for d in found], [("127.0.0.1", "My (odd) Host; v2")])
 
     def test_fallback_hostname(self):
         found = self.discover(b"crosspoint (on crosspoint);81")
-        self.assertEqual([(d.hostname, d.ws_port) for d in found], [("crosspoint", 81)])
+        self.assertEqual([d.hostname for d in found], ["crosspoint"])
 
     def test_garbage_replies_are_ignored(self):
         junk = (b"hello", b"crosspoint", b"crosspoint (on x);", b"crosspoint (on x);abc",
@@ -168,7 +167,6 @@ class Discover(support.MockCase):
             found = self.run_discover(verify=True)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].status.version, "2.1.0")
-        self.assertEqual(found[0].ws_port, self.dev.ws_port)
         self.assertEqual(probe.call_args[0][0], "127.0.0.1")
         self.assertEqual(found[0].to_dict()["status"]["version"], "2.1.0")
 
@@ -201,7 +199,7 @@ class Discover(support.MockCase):
                 mock.patch.object(discovery, "probe", return_value=fake_status()) as probe:
             found = discovery.discover(0.15, udp_port=support.free_udp_port(), udp_addresses=["127.0.0.1"],
                                        try_mdns=True, try_hotspot=True)
-        self.assertEqual([(d.host, d.source, d.ws_port) for d in found], [("127.0.0.9", "mdns", 81)])
+        self.assertEqual([(d.host, d.source) for d in found], [("127.0.0.9", "mdns")])
         self.assertTrue(resolve.called)
         probed = [c[0][0] for c in probe.call_args_list]
         self.assertNotIn("192.168.4.1", probed)  # hotspot only when nothing else was found

@@ -176,19 +176,17 @@ class MockCase(TempDirCase):
                          "the device was sent something the firmware cannot handle")
         self.assertLessEqual(self.dev.max_concurrency, 1,
                              "requests overlapped; the device serves one at a time")
-        self.assertEqual(self.dev.ws_unmasked_frames, 0, "client WebSocket frames must be masked")
 
     def client(self, **kwargs: Any) -> Any:
         from xpoint.client import DeviceClient
         kwargs.setdefault("port", self.dev.port)
-        kwargs.setdefault("ws_port", self.dev.ws_port)
         return DeviceClient("127.0.0.1", **kwargs)
 
     def count(self, method: str, prefix: str = "") -> int:
         return sum(1 for (m, p) in self.dev.requests if m == method and p.startswith(prefix))
 
     def cli_args(self) -> List[str]:
-        return ["--host", "127.0.0.1", "--port", str(self.dev.port), "--ws-port", str(self.dev.ws_port)]
+        return ["--host", "127.0.0.1", "--port", str(self.dev.port)]
 
     def cli(self, *argv: str, **kwargs: Any) -> "CliResult":
         return run_cli(list(argv) + self.cli_args(), **kwargs)

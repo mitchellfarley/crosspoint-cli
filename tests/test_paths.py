@@ -93,7 +93,6 @@ class SplitJoinValidate(unittest.TestCase):
 
     def test_constants(self):
         self.assertEqual(client.DEFAULT_HTTP_PORT, 80)
-        self.assertEqual(client.DEFAULT_WS_PORT, 81)
         self.assertEqual(client.SYSTEM_NAMES, ("System Volume Information", "XTCache"))
         self.assertEqual(client.FAT_FORBIDDEN_CHARS, '\\/:*?"<>|')
         self.assertEqual(client.MIN_TESTED_VERSION, (2, 1, 0))
@@ -154,11 +153,6 @@ class ErrorHierarchy(unittest.TestCase):
                                     hint="Re-read with xpoint settings get.")
         self.assertEqual((device.status, device.code, device.exit_code), (200, "setting_not_applied", 4))
         self.assertEqual(device.hint, "Re-read with xpoint settings get.")
-
-    def test_websocket_error_is_a_transfer_failure(self):
-        from xpoint import ws
-        self.assertTrue(issubclass(ws.WebSocketError, errors.TransferError))
-        self.assertEqual((ws.WebSocketError.code, ws.WebSocketError.exit_code), ("transfer_failed", 5))
 
     def test_removed_errors_are_gone(self):
         import xpoint
