@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -1451,15 +1452,44 @@ def build_parser() -> argparse.ArgumentParser:
 
 # --------------------------------------------------------------------------- main
 
-def _emit_json(ctx: _Context, ok: bool, error: Optional[Dict[str, Any]] = None) -> None:
+def _json_safe(value: Any) -> Any:
+    """A copy that json.dumps can always turn into strict JSON: numbers that
+    are not finite become null, keys become strings."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _emit_json(ctx: _Context, ok: bool, error: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Write the one JSON object of --json mode. Whatever the reader sent,
+    exactly one valid, pure-ASCII object reaches stdout (unpaired surrogates
+    and other odd characters are escaped). Returns an exit code only when the
+    result could not be encoded and an internal_error object was written
+    instead."""
     if not ctx.json:
-        return
-    payload: Dict[str, Any] = {"ok": ok, "command": ctx.command}
-    payload.update(error or {})
+        return None
+    head: Dict[str, Any] = {"ok": ok, "command": ctx.command}
+    head.update(error or {})
+    payload = dict(head)
     for key, value in ctx.result.items():
         payload.setdefault(key, value)
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    override: Optional[int] = None
+    try:
+        text = json.dumps(_json_safe(payload), ensure_ascii=True, allow_nan=False, default=str)
+    except Exception:  # noqa: BLE001 - never leave stdout empty
+        if ok:
+            override = 1
+            head = {"ok": False, "command": ctx.command, "error": "internal_error",
+                    "message": "The result could not be written as JSON.",
+                    "hint": "Re-run with -v and report the traceback.", "exit_code": 1}
+        text = json.dumps(head, ensure_ascii=True, default=str)
+    sys.stdout.write(text + "\n")
     sys.stdout.flush()
+    return override
 
 
 def _fail(ctx: _Context, code: str, message: str, hint: str, exit_code: int) -> int:
@@ -1516,9 +1546,9 @@ def _run(arguments: List[str]) -> int:
     ctx = _Context(args)
     try:
         args.func(ctx)
-        _emit_json(ctx, True)
+        failed = _emit_json(ctx, True)
         sys.stdout.flush()
-        return 0
+        return failed or 0
     except XPointError as exc:
         if ctx.verbose:
             traceback.print_exc(file=sys.stderr)
@@ -1528,6 +1558,15 @@ def _run(arguments: List[str]) -> int:
                      "Interrupted; partial transfers were discarded.", 130)
     except BrokenPipeError:
         raise
+    except (RecursionError, OverflowError) as exc:
+        # Only a reply from the reader can nest this deep or hold such a number.
+        if ctx.verbose:
+            traceback.print_exc(file=sys.stderr)
+        return _fail(ctx, DeviceError.code,
+                     "The reader sent a reply xpoint could not make sense of (%s)."
+                     % type(exc).__name__,
+                     "Check that the address is really the reader, then try again.",
+                     DeviceError.exit_code)
     except Exception as exc:  # noqa: BLE001 - the contract asks for a catch-all
         if ctx.verbose:
             traceback.print_exc(file=sys.stderr)
