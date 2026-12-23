@@ -10,6 +10,7 @@ Importing this module:
 from __future__ import annotations
 
 import contextlib
+import getpass  # noqa: F401  (patched in run_cli)
 import io
 import json
 import os
@@ -216,13 +217,38 @@ class CliResult:
         return "CliResult(code=%r, out=%r, err=%r)" % (self.code, self.out, self.err)
 
 
-class _FakeStdin(io.StringIO):
-    def __init__(self, text: str, tty: bool) -> None:
-        super().__init__(text)
+class _ForbiddenStdin:
+    """Standard input that must never be read: the CLI never asks anything."""
+
+    def __init__(self, tty: bool) -> None:
         self._tty = tty
+        self.touched: List[str] = []
 
     def isatty(self) -> bool:
         return self._tty
+
+    def fileno(self) -> int:
+        self.touched.append("fileno")
+        raise OSError("stdin is not available in tests")
+
+    def _refuse(self, name: str) -> Any:
+        self.touched.append(name)
+        raise EOFError("xpoint tried to read standard input (%s)" % name)
+
+    def read(self, *_a: Any) -> str:
+        return self._refuse("read")
+
+    def readline(self, *_a: Any) -> str:
+        return self._refuse("readline")
+
+    def readlines(self, *_a: Any) -> List[str]:
+        return self._refuse("readlines")
+
+    def __iter__(self) -> "_ForbiddenStdin":
+        return self
+
+    def __next__(self) -> str:
+        return self._refuse("iteration")
 
 
 class _FakeTerminal(io.StringIO):
@@ -230,9 +256,14 @@ class _FakeTerminal(io.StringIO):
         return True
 
 
-def run_cli(argv: Sequence[str], *, stdin: str = "", tty: bool = False, err_tty: bool = False,
+def run_cli(argv: Sequence[str], *, tty: bool = False, out_tty: bool = False, err_tty: bool = False,
             env: Optional[Dict[str, str]] = None, cwd: Optional[os.PathLike] = None) -> CliResult:
     """Run xpoint.cli.main(argv) and capture exit code, stdout and stderr.
+
+    ``tty``, ``out_tty`` and ``err_tty`` make stdin, stdout and stderr claim
+    to be terminals. Whatever they claim, a run that reads standard input or
+    calls input() or getpass() fails the test: no command may ever wait for
+    an answer (architecture section 16.3).
 
     The environment is scrubbed of XPOINT_* and pointed at a config file that
     does not exist, so the developer's own settings never leak into a test.
@@ -242,14 +273,20 @@ def run_cli(argv: Sequence[str], *, stdin: str = "", tty: bool = False, err_tty:
     clean = {k: v for k, v in os.environ.items() if not k.startswith("XPOINT_")}
     clean["XPOINT_CONFIG"] = os.path.join(tempfile.gettempdir(), "xpoint-tests-no-such-config.ini")
     clean.update(env or {})
-    out = io.StringIO()
+    out = _FakeTerminal() if out_tty else io.StringIO()
     err = _FakeTerminal() if err_tty else io.StringIO()
+    fake_stdin = _ForbiddenStdin(tty)
+
+    def no_prompt(*_a: Any, **_k: Any) -> str:
+        return fake_stdin._refuse("prompt")
     old_cwd = os.getcwd()
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, clean, clear=True))
         stack.enter_context(mock.patch.object(sys, "stdout", out))
         stack.enter_context(mock.patch.object(sys, "stderr", err))
-        stack.enter_context(mock.patch.object(sys, "stdin", _FakeStdin(stdin, tty)))
+        stack.enter_context(mock.patch.object(sys, "stdin", fake_stdin))
+        stack.enter_context(mock.patch("builtins.input", no_prompt))
+        stack.enter_context(mock.patch("getpass.getpass", no_prompt))
         if cwd is not None:
             os.chdir(str(cwd))
         try:
@@ -258,6 +295,9 @@ def run_cli(argv: Sequence[str], *, stdin: str = "", tty: bool = False, err_tty:
             code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
         finally:
             os.chdir(old_cwd)
+    if fake_stdin.touched:
+        raise AssertionError("xpoint %s waited for input (%s); no command may prompt"
+                             % (" ".join(argv), ", ".join(fake_stdin.touched)))
     return CliResult(code if code is not None else 0, out.getvalue(), err.getvalue())
 
 
