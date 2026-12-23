@@ -340,12 +340,12 @@ def validate_name(name: str) -> None:
     if name.endswith(".") or name.endswith(" "):
         raise InvalidPathError("The name {0!r} ends with a dot or a space.".format(name))
     try:
-        encoded = name.encode("utf-8")
+        units = len(name.encode("utf-16-le")) // 2
     except UnicodeEncodeError:
         raise InvalidPathError("The name {0!r} is not valid text.".format(name)) from None
-    if len(encoded) > 255:
+    if units > 255:     # the card stores long names as up to 255 UTF-16 code units
         raise InvalidPathError(
-            "The name {0!r}… is too long ({1} bytes; the limit is 255).".format(name[:40], len(encoded))
+            "The name {0!r}… is too long ({1} characters; the limit is 255).".format(name[:40], units)
         )
 
 
@@ -354,7 +354,8 @@ def normalize_remote_path(path: str) -> str:
 
     Raises InvalidPathError if any component is '.' or '..', contains a
     FAT-forbidden character or a control character (< 0x20), starts with a
-    space, ends with '.' or space, or exceeds 255 UTF-8 bytes. ``..`` is
+    space, ends with '.' or space, or exceeds 255 UTF-16 code units (the
+    long-name limit of the card; most characters count as one). ``..`` is
     rejected, not resolved: the client never guesses.
     """
     if not isinstance(path, str):
