@@ -19,11 +19,10 @@ from typing import Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from . import discovery
-from .client import DEFAULT_HTTP_PORT, DEFAULT_TIMEOUT, DEFAULT_WS_PORT, DeviceClient
+from .client import DEFAULT_HTTP_PORT, DEFAULT_TIMEOUT, DeviceClient
 from .errors import DeviceNotFoundError, UsageError
 
 ENV_HOST = "XPOINT_HOST"
-ENV_WS_PORT = "XPOINT_WS_PORT"
 ENV_CONFIG = "XPOINT_CONFIG"
 
 
@@ -31,7 +30,6 @@ ENV_CONFIG = "XPOINT_CONFIG"
 class Config:
     host: Optional[str] = None
     port: Optional[int] = None
-    ws_port: Optional[int] = None
     timeout: Optional[float] = None
 
 
@@ -39,7 +37,6 @@ class Config:
 class Target:
     host: str
     port: int
-    ws_port: int
     timeout: float
     source: str  # "flag" | "env" | "config" | "discovery"
 
@@ -106,20 +103,16 @@ def load_config(path: Optional[pathlib.Path] = None,
     host = section.get("host")
     host = host.strip() if host and host.strip() else None
     port = _number("port", int)
-    ws_port = _number("ws_port", int)
     timeout = _number("timeout", float)
     try:
         if port is not None:
             _check_port(int(port), "port")
-        if ws_port is not None:
-            _check_port(int(ws_port), "ws_port")
         if timeout is not None and timeout <= 0:
             raise UsageError("timeout must be greater than zero.")
     except UsageError as exc:
         raise UsageError("The config file %s is not valid: %s" % (path, exc))
     return Config(host=host,
                   port=int(port) if port is not None else None,
-                  ws_port=int(ws_port) if ws_port is not None else None,
                   timeout=float(timeout) if timeout is not None else None)
 
 
@@ -167,18 +160,8 @@ def parse_host(value: str) -> Tuple[str, Optional[int]]:
     return host, port
 
 
-def _env_int(env: Mapping[str, str], key: str) -> Optional[int]:
-    raw = env.get(key)
-    if raw is None or not raw.strip():
-        return None
-    try:
-        return _check_port(int(raw.strip()), key)
-    except ValueError:
-        raise UsageError("%s must be a port number, not %r." % (key, raw))
-
-
 def resolve_target(*, host: Optional[str] = None, port: Optional[int] = None,
-                   ws_port: Optional[int] = None, timeout: Optional[float] = None,
+                   timeout: Optional[float] = None,
                    env: Optional[Mapping[str, str]] = None, config: Optional[Config] = None,
                    discover_timeout: float = 3.0) -> Target:
     """Work out which reader to talk to. See the module docstring for the order."""
@@ -189,8 +172,6 @@ def resolve_target(*, host: Optional[str] = None, port: Optional[int] = None,
 
     if port is not None:
         _check_port(port, "--port")
-    if ws_port is not None:
-        _check_port(ws_port, "--ws-port")
     if timeout is not None and timeout <= 0:
         raise UsageError("--timeout must be greater than zero.")
 
@@ -211,7 +192,6 @@ def resolve_target(*, host: Optional[str] = None, port: Optional[int] = None,
     final_timeout = timeout if timeout is not None else (
         config.timeout if config.timeout is not None else DEFAULT_TIMEOUT)
 
-    discovered_ws: Optional[int] = None
     inline_port: Optional[int] = None
     if raw_host is not None:
         final_host, inline_port = parse_host(raw_host)
@@ -230,9 +210,10 @@ def resolve_target(*, host: Optional[str] = None, port: Optional[int] = None,
             listing = ", ".join(
                 "%s (%s)" % (d.host, d.hostname) if d.hostname else d.host for d in devices)
             raise DeviceNotFoundError(
-                "Found %d readers: %s. Choose one with --host." % (len(devices), listing))
+                "Found %d readers: %s." % (len(devices), listing),
+                code="multiple_devices",
+                hint="Pass --host with one of the listed addresses.")
         final_host = devices[0].host
-        discovered_ws = devices[0].ws_port
 
     if port is not None:
         final_port = port
@@ -243,24 +224,10 @@ def resolve_target(*, host: Optional[str] = None, port: Optional[int] = None,
     else:
         final_port = DEFAULT_HTTP_PORT
 
-    env_ws = _env_int(env, ENV_WS_PORT)
-    if ws_port is not None:
-        final_ws = ws_port
-    elif env_ws is not None:
-        final_ws = env_ws
-    elif config.ws_port is not None:
-        final_ws = config.ws_port
-    elif discovered_ws and final_port == DEFAULT_HTTP_PORT:
-        final_ws = discovered_ws
-    elif final_port == DEFAULT_HTTP_PORT:
-        final_ws = DEFAULT_WS_PORT
-    else:
-        final_ws = final_port + 1
-
-    return Target(host=final_host, port=final_port, ws_port=final_ws,
+    return Target(host=final_host, port=final_port,
                   timeout=float(final_timeout), source=source)
 
 
 def make_client(target: Target) -> DeviceClient:
-    return DeviceClient(target.host, port=target.port, ws_port=target.ws_port,
+    return DeviceClient(target.host, port=target.port,
                         timeout=target.timeout)
