@@ -189,9 +189,12 @@ class UnboundedReplies(HostileCase):
         head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + b"9" * 5000
                 + b"\r\nConnection: close\r\n\r\n")
         self.dev.raw_reply_next("GET", "/api/files", head, lambda: iter([b"[]"]), times=10)
-        with self.assertRaises(errors.XPointError) as ctx:
-            self.client().list_dir("/")
-        self.assertNotEqual(ctx.exception.code, "internal_error")
+        # Depending on the Python version the number is refused or merely too
+        # big to matter; either way nothing but an ordinary error may come out.
+        try:
+            self.assertEqual(self.client().list_dir("/"), [])
+        except errors.XPointError as exc:
+            self.assertNotEqual(exc.code, "internal_error")
 
     def test_cli_reports_an_endless_status_reply_as_one_json_error(self):
         self.dev.raw_reply_next("GET", "/api/status", OK_JSON, endless(b'{"version":"2.1.0","x":"'), times=10)
