@@ -86,11 +86,9 @@ When the reader creates its own hotspot:
    screen.
 3. `xpoint info --host 192.168.4.1`
 
-While the computer is on the reader's hotspot it has no internet access, so
-`xpoint firmware latest`, `firmware download`, and `firmware push` without a
-file cannot reach GitHub. Download the image first on your normal network
-(`xpoint firmware download --board …`), then switch to the hotspot and run
-`xpoint firmware push FILE`.
+While the computer is on the reader's hotspot it has no internet access.
+Download anything you need (a firmware image, a web page) before you switch
+networks.
 
 The hotspot accepts at most four clients.
 
@@ -154,21 +152,22 @@ Turn the setting off again afterwards if you prefer.
 
 ## A file was skipped
 
-`send`, `sync` and `backup` skip, and report, the following:
+`send` skips, and reports, the following:
 
 - Local files and folders whose names start with a dot.
 - Names the SD card cannot store: those containing `\ / : * ? " < > |` or
   control characters, starting with a space, or ending with a dot or a space.
 - The system folders `System Volume Information` and `XTCache`.
-- On `backup`: hidden files and the reader's saved passwords, which the
-  firmware refuses to hand out.
 
-## `sync` did not upload a file I edited
+`pull` cannot fetch hidden files or the reader's saved passwords; the
+firmware refuses to hand them out.
 
-The reader reports names and sizes only, with no dates or checksums. `sync`
-therefore treats a file as changed only when its size differs. An edit that
-keeps the size identical is not noticed. Run `xpoint sync --force …` to send
-everything again.
+## Telling whether a file changed
+
+The reader reports names and sizes only, with no dates or checksums. A script
+or agent that mirrors a folder can compare sizes, and nothing else. An edit
+that keeps the size identical cannot be detected; send the file again with
+`--overwrite` when in doubt.
 
 ## A setting did not change
 
@@ -183,16 +182,11 @@ language. Run `xpoint settings list` to see the exact keys and labels.
 
 ## Firmware
 
-- `xpoint firmware push` only copies the image to the SD card as
-  `/firmware.bin`. Nothing is installed until you go to **Settings → System →
-  SD Card Firmware Update** on the reader, choose `firmware.bin`, and confirm.
-- "Could not tell which firmware image fits this reader": the reader's model name is only known for
-  the X3 and X4. For any other board pass `--board`, for example
-  `--board x4pro`. The valid names are listed by `xpoint firmware download --help`.
-- "GitHub rate limit": GitHub allows a limited number of anonymous requests
-  per hour from one address. Wait and try again.
-- The BOOX Picco build cannot update from the SD card, so `push` refuses it
-  unless `--force` is given.
+`xpoint` has no firmware command. The [firmware recipe](recipes.md#stage-a-firmware-update)
+shows how to download an official image, check it, and copy it to the SD
+card with `xpoint send`. Nothing is installed until you go to **Settings →
+System → SD Card Firmware Update** on the reader, choose `firmware.bin`, and
+confirm.
 
 ## Warnings about the firmware version
 
