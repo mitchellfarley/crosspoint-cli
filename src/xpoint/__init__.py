@@ -18,6 +18,7 @@ from .errors import (  # noqa: E402
     LocalPathError,
     NotCrossPointError,
     NotFoundError,
+    OutcomeUnknownError,
     PartialFailureError,
     ProtectedPathError,
     TransferError,
@@ -45,5 +46,6 @@ __all__ = [
     "ProtectedPathError",
     "DirectoryNotEmptyError",
     "TransferError",
+    "OutcomeUnknownError",
     "PartialFailureError",
 ]

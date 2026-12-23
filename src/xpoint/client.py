@@ -51,6 +51,7 @@ from .errors import (
     LocalPathError,
     NotCrossPointError,
     NotFoundError,
+    OutcomeUnknownError,
     ProtectedPathError,
     TransferError,
     UsageError,
@@ -62,6 +63,7 @@ __all__ = [
     "DEFAULT_TIMEOUT",
     "LIST_TIMEOUT",
     "TRANSFER_TIMEOUT",
+    "CHANGE_TIMEOUT",
     "SYSTEM_NAMES",
     "FAT_FORBIDDEN_CHARS",
     "MIN_TESTED_VERSION",
@@ -82,6 +84,7 @@ DEFAULT_HTTP_PORT = 80
 DEFAULT_TIMEOUT = 10.0          # seconds, small requests
 LIST_TIMEOUT = 30.0             # directory listings, settings
 TRANSFER_TIMEOUT = 60.0         # per socket operation during upload/download
+CHANGE_TIMEOUT = 60.0           # least time allowed for a request that changes something
 SYSTEM_NAMES = ("System Volume Information", "XTCache")
 FAT_FORBIDDEN_CHARS = '\\/:*?"<>|'
 MIN_TESTED_VERSION = (2, 1, 0)
@@ -102,6 +105,7 @@ _DEADLINE_FACTOR = 3            # a small request may take this many timeouts in
 _MIN_PROGRESS = 16 * 1024       # bytes a transfer must move per transfer_timeout
 _MAX_PATH_BYTES = 1024          # longest path walk() accepts from a listing
 _MAX_SAID = 300                 # device text quoted in an error message
+_READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS", "PROPFIND")
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 _SYSTEM_NAMES_FOLDED = tuple(name.casefold() for name in SYSTEM_NAMES)
 
@@ -640,13 +644,22 @@ class DeviceClient:
         exchange must finish within three times ``timeout``, and the reply
         body may be at most ``max_bytes`` long.
 
-        Never raises for an HTTP status. Raises DeviceUnreachableError for
-        connection failures and timeouts, TransferError when the reply was
-        cut short or unreadable, and DeviceError when it is larger than
-        ``max_bytes``.
+        A request that changes something (any method other than GET, HEAD,
+        OPTIONS, PROPFIND) is given at least CHANGE_TIMEOUT seconds, because
+        the reader does slow SD-card work before it answers. If its answer
+        is lost after the request was sent, OutcomeUnknownError is raised:
+        the change may have been made, so it must not be blindly repeated.
+
+        Never raises for an HTTP status. Raises DeviceUnreachableError when
+        the connection cannot be opened (and for read-only requests that time
+        out), TransferError when the reply was cut short or unreadable, and
+        DeviceError when it is larger than ``max_bytes``.
         """
         url = _build_url(path, query)
+        changing = method.upper() not in _READ_ONLY_METHODS
         timeout = self.timeout if timeout is None else timeout
+        if changing:
+            timeout = max(timeout, CHANGE_TIMEOUT)
         conn = self._connect(timeout, time.monotonic() + _DEADLINE_FACTOR * timeout)
         try:
             try:
@@ -670,13 +683,20 @@ class DeviceClient:
                 ) from None
             except http.client.InvalidURL as exc:
                 raise UsageError("Invalid request path {0!r}.".format(url)) from exc
-            except OSError as exc:      # includes timeouts, resets, RemoteDisconnected
-                raise _unreachable(self.host) from exc
-            except http.client.IncompleteRead as exc:
-                raise TransferError(
-                    "The reader's reply to {0} {1} was cut short.".format(method, path)
-                ) from exc
-            except (http.client.HTTPException, ValueError) as exc:     # ValueError: absurd header values
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                # OSError covers timeouts, resets and RemoteDisconnected;
+                # ValueError covers absurd header values.
+                if changing:
+                    raise OutcomeUnknownError(
+                        "The reader at {0} did not answer {1} {2} in time or the connection was "
+                        "lost. The change may still have been made.".format(self.host, method, path)
+                    ) from exc
+                if isinstance(exc, OSError):
+                    raise _unreachable(self.host) from exc
+                if isinstance(exc, http.client.IncompleteRead):
+                    raise TransferError(
+                        "The reader's reply to {0} {1} was cut short.".format(method, path)
+                    ) from exc
                 raise TransferError(
                     "The reply from {0} to {1} {2} could not be understood.".format(self.host, method, path)
                 ) from exc
