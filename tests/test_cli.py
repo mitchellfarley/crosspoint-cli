@@ -1298,6 +1298,19 @@ class JsonContract(CliCase):
         self.assertEqual([e["name"] for e in result.json()["entries"]], ["a.txt"])
         self.assertTrue(result.err.strip())
 
+    def test_old_firmware_warning_with_json_goes_to_stderr_even_on_failure(self):
+        """Section 16.4 as clarified: the warning is the one thing a --json run may write to stderr."""
+        self.dev.version = "1.9.3"
+        for argv, code in ((["ls", "/"], 0), (["ls", "/Nope"], 4)):
+            result = self.cli("--json", *argv)
+            self.assertEqual(result.code, code, (argv, result))
+            self.assertEqual(result.json()["ok"], code == 0)
+            self.assertIn("1.9.3", result.err, argv)
+            self.assertEqual(len(result.err.strip().splitlines()), 1, "one warning line, nothing else")
+            quiet = self.cli("--json", "--quiet", *argv)
+            self.assertEqual((quiet.code, quiet.err), (code, ""), argv)
+            self.assertEqual(quiet.json()["ok"], code == 0)
+
     def test_status_is_checked_once_per_command(self):
         self.dev.add_file("/Books/a.epub", b"a")
         local = self.write_local("lib/x.txt", b"x")
