@@ -217,12 +217,16 @@ Notes:
 ## Back up the SD card
 
 ```sh
+set -eu   # stop at the first command that fails
 B="crosspoint-backup-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$B"
+mkdir "$B"   # a new, empty folder; fails if it already exists
 xpoint pull --to "$B/sdcard" /
 xpoint info --json > "$B/info.json"
 xpoint settings list --json > "$B/settings.json"
 ```
+
+Always pull into a new, empty folder like this one, never into your home or
+a project folder: `pull` writes whatever file names the reader reports.
 
 This gives you the files under `sdcard/`, the firmware version and model in
 `info.json`, and every setting in `settings.json`.

@@ -153,14 +153,16 @@ readable text, or convert to EPUB with `pandoc` if it is installed.
 **Mirror a folder:** `xpoint ls -R --json /Books`, compare names (ignoring
 case) and `size` with the local files, `send` the new ones,
 `send --overwrite` those whose size differs, and `rm --yes` remote extras
-only if the user asked for an exact mirror. The reader reports no dates or
-checksums, so size is all there is.
+only if the user asked for an exact mirror. First check that the local
+folder exists and is not empty, or a wrong path empties the reader's folder.
+The reader reports no dates or checksums, so size is all there is.
 
 **Back up:**
 
 ```sh
+set -eu
 B="crosspoint-backup-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$B"
+mkdir "$B"
 xpoint pull --json --to "$B/sdcard" /
 xpoint info --json > "$B/info.json"
 xpoint settings list --json > "$B/settings.json"

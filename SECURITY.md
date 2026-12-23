@@ -38,7 +38,9 @@ Problems in this tool's own code, for example:
 - `xpoint` waiting for input, or acting on anything other than its arguments,
   in a way that lets file names or device replies steer an AI agent or script
   into a destructive command.
-- Leaking information to a third party. The tool contacts only the reader.
+- Leaking information to a third party. The tool is meant to talk only to
+  the reader and, when searching for it, to the local network as described
+  under "What this tool does to limit risk".
 
 ## What is out of scope
 
@@ -84,8 +86,15 @@ What follows from this:
   accident. Every changing command supports `--dry-run`.
 - It cannot install firmware and has no firmware command. Installing always
   happens on the reader, with a person confirming it.
-- It contacts nothing except the reader, has no third-party dependencies,
-  stores no credentials and sends no telemetry.
+- With an address given (`--host`, `XPOINT_HOST` or the config file) it
+  contacts that address and nothing else. Without one, it searches: it sends
+  a UDP broadcast (the five bytes `hello`, port 8134) on the local network,
+  asks the system's name resolver for `crosspoint.local`, tries the hotspot
+  address `192.168.4.1`, and requests `/api/status` from whatever answers.
+  Other machines on the network can see that search and can answer it. Give
+  the address to avoid it.
+- It contacts no internet service, has no third-party dependencies, stores
+  no credentials and sends no telemetry.
 
 ### A note for people running it through an AI agent
 
