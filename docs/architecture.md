@@ -822,7 +822,8 @@ recipes built from the nine commands and ordinary tools.
   `command` is one of `find`, `info`, `ls`, `send`, `pull`, `rm`, `mv`,
   `mkdir`, `settings`.
 - **Failure, `--json`:** exactly one JSON object and a newline on **stdout**,
-  nothing on stderr (unless `-v`). This replaces the nested shape in §10.3:
+  nothing on stderr (unless `-v`, and apart from the firmware warning
+  below). This replaces the nested shape in §10.3:
 
   ```json
   {
@@ -841,6 +842,10 @@ recipes built from the nine commands and ordinary tools.
   commands also include their partial result lists (`sent`, `pulled`,
   `deleted`, `created`, `skipped`, `failed`, …); each `failed` entry is
   `{…the item's path fields…, "error": "<code>", "message": "…"}`.
+- **Firmware warning (§10.4 rule 7) in `--json` mode:** still one line on
+  stderr, on success or failure, suppressed by `--quiet`. It is never part
+  of stdout, so stdout stays exactly one JSON object. Agents should parse
+  stdout only.
 - **Bad arguments in `--json` mode** (anything argparse rejects, when
   `--json` appears anywhere in the arguments) produce the same failure
   object with `"error": "usage"`, exit code 2, instead of argparse's usage
