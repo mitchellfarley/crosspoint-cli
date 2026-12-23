@@ -21,7 +21,7 @@ While the File Transfer screen is open, and only then, the reader runs:
 |---|---|---|
 | HTTP API | TCP 80 | everything by default |
 | WebDAV (same server) | TCP 80 | moving and renaming folders |
-| WebSocket upload | TCP 81 | uploads with `--via ws` |
+| WebSocket upload | TCP 81 | not used (the reader's web page and the Calibre plugin use it) |
 | Discovery responder | UDP 8134 | `xpoint find` and automatic discovery |
 | mDNS name `crosspoint.local` | UDP 5353 | discovery fallback |
 
@@ -31,7 +31,7 @@ There is no password and no encryption on any of these. See
 ## Finding the reader
 
 1. `xpoint` broadcasts the five bytes `hello` to UDP port 8134. A reader
-   answers `crosspoint (on <hostname>);<websocket port>`, and the address the
+   answers `crosspoint (on <hostname>);81`, and the address the
    answer came from is the reader's address.
 2. If nothing answers, it tries to resolve `crosspoint.local`.
 3. If that fails too, it tries `192.168.4.1`, the usual address of the
@@ -47,15 +47,14 @@ reply is JSON with a firmware version in it. When you give an address with
 |---|---|
 | `info` | `GET /api/status` |
 | `ls` | `GET /api/files?path=…` |
-| `pull`, `backup` | `GET /api/files` to walk folders, `GET /download?path=…` per file |
-| `send`, `sync` | `GET /api/files` to check what exists, `POST /mkdir`, `POST /upload?path=…` (multipart) per file; or the WebSocket protocol on port 81 with `--via ws` |
+| `pull` | `GET /api/files` to walk folders, `GET /download?path=…` per file |
+| `send` | `GET /api/files` to check what exists, `POST /mkdir`, `POST /upload?path=…` (multipart) per file |
 | `mkdir` | `POST /mkdir`, one level at a time |
 | `rm` | `POST /delete`, one item at a time |
 | `mv` | `POST /rename` or `POST /move` for files; WebDAV `MOVE` with `Overwrite: F` for folders, or when both folder and name change |
 | `settings` | `GET /api/settings`, `POST /api/settings` |
-| `firmware latest`, `firmware download` | GitHub's releases API and release downloads for `crosspoint-reader/crosspoint-reader`; the reader is only asked for its version and model |
-| `firmware push` | the above, then an upload of `/firmware.bin` |
-| `convert` | none |
+
+`xpoint` contacts nothing except the reader.
 
 ## Things the client has to work around
 
@@ -79,8 +78,8 @@ behaviours need care, and they explain some of what `xpoint` does:
   uses it for folders, always with `Overwrite: F` because the firmware's
   default is to replace the destination.
 - **No dates, no checksums, no free space, no battery level.** The listing
-  gives names and sizes only. This is why `sync` compares sizes, and why
-  `info` cannot show battery or storage.
+  gives names and sizes only. This is why `info` cannot show battery or storage, and
+  why a script that mirrors a folder can only compare sizes.
 - **Bad settings are ignored silently.** The reader answers "Applied N
   setting(s)". `settings set` validates against the definitions the reader
   publishes, compares N with what it sent, and reads the values back.
@@ -91,42 +90,22 @@ behaviours need care, and they explain some of what `xpoint` does:
   settings) are retried after a connection error. A failed upload, delete or
   move is reported, not repeated.
 
-## Firmware
+## What was left out on purpose
 
-No network request can install firmware or start an update. What the
-firmware does support is installing a `.bin` file from the SD card, started
-and confirmed by a person on the reader (**Settings → System → SD Card
-Firmware Update**).
+`xpoint` is deliberately small: nine commands that each do one thing, meant
+to be driven by an AI agent or a script. Mirroring a folder, backing up the
+card, converting documents and fetching firmware are not commands. They are
+short [recipes](recipes.md) built from the nine commands and ordinary tools.
 
-`xpoint firmware push` prepares that step:
-
-1. Looks up the release on GitHub and picks the asset for the reader's board.
-2. Downloads it, only from
-   `https://github.com/crosspoint-reader/crosspoint-reader/releases/download/`.
-3. Checks the size, the SHA-256 that GitHub reports for the asset, the image
-   header, and the board tag embedded in the image.
-4. Uploads it as `/firmware.bin` and checks the size on the reader.
-5. Prints the steps to finish on the reader.
-
-The reader runs its own validation again before it flashes anything.
-
-## Converting to EPUB
-
-`xpoint convert` runs entirely on the computer. It reads a text, Markdown or
-HTML file and writes an EPUB 3 file (with an EPUB 2 table of contents for
-compatibility). The Markdown support is deliberately small: headings,
-paragraphs, emphasis, code, lists, block quotes, rules and links. Scripts,
-styles and images in HTML input are dropped. The same input always produces
-the same output file, byte for byte.
-
-The firmware reads `.txt` and `.md` files directly, so converting is
-optional.
+No network request can install firmware or start an update. The firmware
+installs a `.bin` file from the SD card only when a person starts and
+confirms it on the reader (**Settings → System → SD Card Firmware Update**).
+The most any client can do is put the file there.
 
 ## The simulated device
 
 `tests/mock_device.py` is a stand-in for the reader, written from the same
-reading of the firmware source: the HTTP API, WebDAV, the WebSocket upload
-protocol and the UDP responder, with the same status codes and messages. The
+reading of the firmware source: the HTTP API, WebDAV and the UDP responder, with the same status codes and messages. The
 whole test suite runs against it on `127.0.0.1`.
 
 It is only as accurate as that reading. Where a real reader behaves
