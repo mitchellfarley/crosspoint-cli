@@ -80,6 +80,49 @@ def _refuse_protected(path: str, action: str) -> None:
             "folder the reader protects). xpoint does not change those." % (action, path))
 
 
+_MAX_MESSAGE = 300
+
+
+def _show(text: str) -> str:
+    """Text made safe to print on one line.
+
+    File names, error replies and status fields come from the reader (or from
+    whatever answers in its place). Control characters, terminal escapes,
+    invisible and direction-changing characters and unpaired surrogates are
+    replaced by a visible escape such as ``\\x1b`` so they cannot forge extra
+    output lines or drive the terminal.
+    """
+    if text.isprintable():
+        return text
+    parts = []
+    for ch in text:
+        if ch.isprintable():
+            parts.append(ch)
+        else:
+            code = ord(ch)
+            parts.append("\\x%02x" % code if code < 0x100 else
+                         "\\u%04x" % code if code < 0x10000 else "\\U%08x" % code)
+    return "".join(parts)
+
+
+def _brief(text: str) -> str:
+    """An error message or hint: safe to print and capped in length."""
+    shown = _show(text)
+    if len(shown) > _MAX_MESSAGE:
+        shown = shown[:_MAX_MESSAGE - 16].rstrip() + " ... (shortened)"
+    return shown
+
+
+def _print(line: str, stream: Any) -> None:
+    """Print one line for people; nothing device-supplied reaches the terminal raw."""
+    line = _show(line)
+    try:
+        print(line, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
+
+
 # Limits for walking the reader's folders. A real FAT card cannot hold paths
 # this deep or this long; a listing that claims otherwise is broken or hostile.
 _MAX_WALK_DEPTH = 32
@@ -121,7 +164,7 @@ def _failure_item(exc: XPointError, message: Optional[str] = None, **fields: Any
     """One entry of a ``failed`` list: the item's path fields plus error code and message."""
     item = dict(fields)
     item["error"] = exc.code
-    item["message"] = message or str(exc)
+    item["message"] = _brief(message or str(exc))
     return item
 
 
@@ -134,7 +177,7 @@ def _finish_multi(ctx: "_Context", failures: Sequence[XPointError], succeeded: i
     if succeeded == 0 and len(failures) == 1:
         raise _Failed(str(first), first)
     for failure in failures:
-        ctx.error("failed: %s" % failure)
+        ctx.error("failed: %s" % _brief(str(failure)))
     if succeeded == 0 and len({f.code for f in failures}) == 1:
         raise _Failed("All %d items failed." % len(failures), first)
     raise PartialFailureError("%d of %d items failed." % (len(failures), len(failures) + succeeded))
@@ -144,6 +187,7 @@ class _Progress:
     """A single self-overwriting progress line on stderr."""
 
     def __init__(self, label: str) -> None:
+        label = _show(label)
         self.label = label if len(label) <= 32 else label[:29] + "..."
         self.started = time.monotonic()
         self.last = 0.0
@@ -181,7 +225,7 @@ class _StderrHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            print("[xpoint] " + record.getMessage(), file=sys.stderr)
+            _print("[xpoint] " + record.getMessage(), sys.stderr)
         except Exception:  # noqa: BLE001 - logging must never break a command
             pass
 
@@ -204,26 +248,26 @@ class _Context:
     def out(self, line: str = "") -> None:
         """A result line for people (stdout). Silent in --json mode."""
         if not self.json:
-            print(line, file=sys.stdout)
+            _print(line, sys.stdout)
 
     def info(self, line: str) -> None:
         """An informational line (stderr). Silent with --quiet or --json."""
         if not self.quiet and not self.json:
-            print(line, file=sys.stderr)
+            _print(line, sys.stderr)
 
     def warn(self, line: str) -> None:
         """A warning (stderr), also in --json mode; only --quiet silences it."""
         if not self.quiet:
-            print("warning: " + line, file=sys.stderr)
+            _print("warning: " + line, sys.stderr)
 
     def error(self, line: str) -> None:
         """A line about a failure (stderr). Silent in --json mode: the JSON object says it."""
         if not self.json:
-            print(line, file=sys.stderr)
+            _print(line, sys.stderr)
 
     def debug(self, line: str) -> None:
         if self.verbose:
-            print("[xpoint] " + line, file=sys.stderr)
+            _print("[xpoint] " + line, sys.stderr)
 
     def progress(self, label: str) -> Optional[_Progress]:
         if self.quiet or self.json:
@@ -355,7 +399,12 @@ def _cmd_find(ctx: _Context) -> None:
         devices = _discovery.discover(timeout=seconds, http_port=port)
     else:
         devices = _discovery.discover(timeout=seconds)
-    ctx.result["devices"] = [d.to_dict() for d in devices]
+    found = []
+    for device in devices:
+        item = device.to_dict()
+        item["hostname"] = _config.safe_hostname(device.hostname)
+        found.append(item)
+    ctx.result["devices"] = found
     if not devices:
         raise DeviceNotFoundError(
             "No reader was found on this network. Wake the reader, open File Transfer and wait "
@@ -370,8 +419,9 @@ def _cmd_find(ctx: _Context) -> None:
             mode = {"STA": "on Wi-Fi", "AP": "hotspot"}.get(status.mode or "", status.mode or "")
             if mode:
                 parts.append(mode)
-        if device.hostname:
-            parts.append(device.hostname)
+        hostname = _config.safe_hostname(device.hostname)
+        if hostname:
+            parts.append(hostname)
         ctx.out("  ".join(parts))
 
 
@@ -1414,6 +1464,7 @@ def _emit_json(ctx: _Context, ok: bool, error: Optional[Dict[str, Any]] = None) 
 
 def _fail(ctx: _Context, code: str, message: str, hint: str, exit_code: int) -> int:
     """Report a failure: one JSON object on stdout, or two lines on stderr."""
+    message, hint = _brief(message), _brief(hint)
     ctx.error("error: %s" % message)
     ctx.error("hint: %s" % hint)
     _emit_json(ctx, False, {"error": code, "message": message, "hint": hint,
