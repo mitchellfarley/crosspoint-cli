@@ -143,9 +143,10 @@ shown.
 
 `error` is a stable code from the table below. `message` and `hint` are
 plain sentences whose wording may change; match on `error`, not on text.
-`command` is `null` when no command could be recognised. With `--json`
-nothing is written to standard error (warnings about an old or forked
-firmware are the exception).
+`command` is `null` when no command could be recognised. Parse standard
+output only: it is always exactly one JSON object. The one thing that may
+appear on standard error with `--json` is a warning about old or forked
+firmware; pass `--quiet` to silence it.
 
 Commands that take several items (`send`, `pull`, `rm`, `mkdir`) also
 include their result lists on failure. Each `failed` entry has the item's
