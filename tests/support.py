@@ -10,7 +10,6 @@ Importing this module:
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -19,10 +18,8 @@ import shutil
 import socket
 import sys
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +34,7 @@ from mock_device import MockDevice  # noqa: E402
 
 __all__ = [
     "MockDevice", "MockCase", "TempDirCase", "run_cli", "free_port",
-    "FakeGitHub", "make_firmware_image", "patch_everywhere", "BLOCKED",
+    "patch_everywhere", "BLOCKED",
 ]
 
 # --------------------------------------------------------------------------
@@ -266,7 +263,7 @@ def run_cli(argv: Sequence[str], *, stdin: str = "", tty: bool = False, err_tty:
 
 @contextlib.contextmanager
 def patch_everywhere(name: str, replacement: Any, home: str,
-                     users: Sequence[str] = ("xpoint.cli", "xpoint.config", "xpoint.sync")) -> Iterator[None]:
+                     users: Sequence[str] = ("xpoint.cli", "xpoint.config")) -> Iterator[None]:
     """Patch ``home.name`` and any ``from home import name`` copies in users.
 
     The contract does not say whether cli/config call ``discovery.discover()``
@@ -286,200 +283,3 @@ def patch_everywhere(name: str, replacement: Any, home: str,
             if getattr(module, name, None) is original:
                 stack.enter_context(mock.patch.object(module, name, replacement))
         yield
-
-
-# --------------------------------------------------------------------------
-# Fake GitHub (release API + asset downloads) on 127.0.0.1
-# --------------------------------------------------------------------------
-
-BOARDS = ("x3-x4", "sticky", "x4pro", "x4c", "papermono", "metalio_eink4",
-          "eego_a4", "picco", "onepage", "ws397")
-
-
-def make_firmware_image(board_tag: Optional[str] = "x4", *, size: int = 70000,
-                        appended_hash: bool = True, first_byte: int = 0xE9,
-                        filler: int = 0x5A) -> bytes:
-    """A syntactically plausible ESP32 image: 0xE9 magic, optional board tag,
-    and (when appended_hash) byte 23 == 1 with a trailing SHA-256."""
-    body_size = size - 32 if appended_hash else size
-    body = bytearray([filler]) * body_size
-    body[0] = first_byte
-    body[23] = 1 if appended_hash else 0
-    if board_tag is not None:
-        tag = b"CROSSPOINT-BOARD-V1:" + board_tag.encode("ascii") + b";"
-        body[4096:4096 + len(tag)] = tag
-    data = bytes(body)
-    if appended_hash:
-        data += hashlib.sha256(data).digest()
-    return data
-
-
-class FakeGitHub:
-    """Serves a release JSON modelled on the real 2.1.0 response, and assets."""
-
-    REPO = "crosspoint-reader/crosspoint-reader"
-
-    def __init__(self, tag: str = "2.1.0") -> None:
-        self.tag = tag
-        self.requests: List[Tuple[str, Dict[str, str]]] = []
-        self.assets: Dict[str, bytes] = {}
-        self.routes: Dict[str, Tuple[int, bytes]] = {}
-        self.omit_digest: List[str] = []
-        self.wrong_digest: List[str] = []
-        self.wrong_size: List[str] = []
-        self.api_status = 200
-        self._httpd: Optional[ThreadingHTTPServer] = None
-        self._thread: Optional[threading.Thread] = None
-        self.port = 0
-        for board in BOARDS:
-            tag_name = "x4" if board == "x3-x4" else board
-            self.assets["crosspoint-%s-%s.bin" % (tag, board)] = make_firmware_image(
-                tag_name, size=66000 + 16 * len(board))
-
-    # -- addresses -----------------------------------------------------------
-    @property
-    def api_base(self) -> str:
-        return "http://127.0.0.1:%d" % self.port
-
-    @property
-    def download_prefix(self) -> str:
-        return "http://127.0.0.1:%d/%s/releases/download/" % (self.port, self.REPO)
-
-    def asset_url(self, name: str) -> str:
-        return "%s%s/%s" % (self.download_prefix, self.tag, name)
-
-    # -- content -------------------------------------------------------------
-    def release_json(self) -> Dict[str, Any]:
-        assets = []
-        for index, (name, data) in enumerate(sorted(self.assets.items())):
-            digest = hashlib.sha256(data).hexdigest()
-            if name in self.wrong_digest:
-                digest = "0" * 64
-            entry: Dict[str, Any] = {
-                "url": "%s/repos/%s/releases/assets/%d" % (self.api_base, self.REPO, 1000 + index),
-                "id": 1000 + index,
-                "name": name,
-                "label": "",
-                "content_type": "application/octet-stream",
-                "state": "uploaded",
-                "size": len(data) + (7 if name in self.wrong_size else 0),
-                "digest": "sha256:" + digest,
-                "download_count": 1234,
-                "created_at": "2026-12-15T10:00:00Z",
-                "updated_at": "2026-12-15T10:00:05Z",
-                "browser_download_url": self.asset_url(name),
-            }
-            if name in self.omit_digest:
-                entry["digest"] = None
-            assets.append(entry)
-        assets.append({
-            "id": 999, "name": "LICENSE", "size": 1071, "state": "uploaded",
-            "content_type": "application/octet-stream",
-            "digest": "sha256:" + "ab" * 32,
-            "browser_download_url": self.asset_url("LICENSE"),
-        })
-        assets.append({
-            "id": 998, "name": "crosspoint-%s-x3-x4.bin.sig" % self.tag, "size": 64,
-            "state": "uploaded", "digest": None,
-            "browser_download_url": self.asset_url("crosspoint-%s-x3-x4.bin.sig" % self.tag),
-        })
-        return {
-            "url": "%s/repos/%s/releases/1" % (self.api_base, self.REPO),
-            "html_url": "https://github.com/%s/releases/tag/%s" % (self.REPO, self.tag),
-            "id": 1,
-            "tag_name": self.tag,
-            "target_commitish": "master",
-            "name": self.tag,
-            "draft": False,
-            "prerelease": False,
-            "created_at": "2026-12-15T09:00:00Z",
-            "published_at": "2026-12-15T10:01:00Z",
-            "assets": assets,
-            "body": "Release notes",
-        }
-
-    def _respond(self, path: str) -> Tuple[int, str, bytes]:
-        if path in self.routes:
-            status, body = self.routes[path]
-            return status, "application/json", body
-        api_prefix = "/repos/%s/releases/" % self.REPO
-        if path.startswith(api_prefix):
-            if self.api_status != 200:
-                return self.api_status, "application/json", b'{"message":"API rate limit exceeded"}'
-            rest = path[len(api_prefix):]
-            if rest == "latest" or rest == "tags/" + self.tag:
-                return 200, "application/json", json.dumps(self.release_json()).encode("utf-8")
-            return 404, "application/json", b'{"message":"Not Found"}'
-        dl_prefix = "/%s/releases/download/%s/" % (self.REPO, self.tag)
-        if path.startswith(dl_prefix):
-            name = path[len(dl_prefix):]
-            if name in self.assets:
-                return 200, "application/octet-stream", self.assets[name]
-        return 404, "text/plain", b"Not Found"
-
-    # -- lifecycle -------------------------------------------------------------
-    def start(self) -> "FakeGitHub":
-        outer = self
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def do_GET(self) -> None:  # noqa: N802
-                outer.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
-                status, ctype, body = outer._respond(self.path.split("?", 1)[0])
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(body)
-                self.close_connection = True
-
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._httpd.daemon_threads = True
-        self.port = self._httpd.server_address[1]
-        self._thread = threading.Thread(target=self._httpd.serve_forever,
-                                        kwargs={"poll_interval": 0.05}, daemon=True)
-        self._thread.start()
-        return self
-
-    def stop(self) -> None:
-        if self._httpd is not None:
-            self._httpd.shutdown()
-            self._httpd.server_close()
-            self._httpd = None
-        if self._thread is not None:
-            self._thread.join(timeout=3)
-            self._thread = None
-
-    def __enter__(self) -> "FakeGitHub":
-        return self.start()
-
-    def __exit__(self, *exc: Any) -> None:
-        self.stop()
-
-    @contextlib.contextmanager
-    def patched_into_xpoint(self) -> Iterator[None]:
-        """Point xpoint.firmware's GitHub calls at this server.
-
-        The real functions still run; only api_base / allowed_prefix change.
-        """
-        from xpoint import firmware
-
-        real_fetch = firmware.fetch_release
-        real_download = firmware.download_asset
-
-        def fetch_release(tag: Optional[str] = None, **kwargs: Any) -> Any:
-            kwargs["api_base"] = self.api_base
-            return real_fetch(tag, **kwargs)
-
-        def download_asset(asset: Any, dest_dir: Any, **kwargs: Any) -> Any:
-            kwargs["allowed_prefix"] = self.download_prefix
-            return real_download(asset, dest_dir, **kwargs)
-
-        with patch_everywhere("fetch_release", fetch_release, "xpoint.firmware"):
-            with patch_everywhere("download_asset", download_asset, "xpoint.firmware"):
-                yield
