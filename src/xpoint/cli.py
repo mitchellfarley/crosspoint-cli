@@ -815,6 +815,14 @@ def _cmd_pull(ctx: _Context) -> None:
                     raise LocalPathError(
                         "%s already exists on this computer. Use --overwrite to replace it or "
                         "--skip-existing to leave it." % local)
+            part = local.with_name(local.name + ".part")
+            if os.path.lexists(str(part)):
+                # The download is staged under this name; never write over or through it.
+                raise LocalPathError(
+                    "Cannot save %s: %s already exists on this computer, and xpoint needs that "
+                    "name for its temporary file. --overwrite does not cover it."
+                    % (entry.path, part),
+                    hint="Move or remove that .part file, or pull into another folder with --to.")
             size = entry.size
             if not dry:
                 progress = ctx.progress(entry.name)
