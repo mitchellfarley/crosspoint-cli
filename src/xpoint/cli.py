@@ -268,12 +268,23 @@ class _Context:
         self.client: Optional[DeviceClient] = None
         self.target: Optional[_config.Target] = None
         self.status: Optional[DeviceStatus] = None
+        self.stdout_closed = False
 
     # -- output
     def out(self, line: str = "") -> None:
         """A result line for people (stdout). Silent in --json mode."""
-        if not self.json:
+        if self.json or self.stdout_closed:
+            return
+        try:
             _print(line, sys.stdout)
+        except BrokenPipeError:
+            # Whoever read our output has gone (for example `| head -1`). A
+            # command that only reads may stop; one that changes things must
+            # finish its work and exit with its real code.
+            if self.command not in _CHANGING_COMMANDS:
+                raise
+            self.stdout_closed = True
+            _silence_stdout()
 
     def info(self, line: str) -> None:
         """An informational line (stderr). Silent with --quiet or --json."""
@@ -652,8 +663,15 @@ def _cmd_send(ctx: _Context) -> None:
         stopped: Optional[XPointError] = None
         word = "would send" if dry else "sent"
 
-        for job in jobs:
+        clash = _colliding([_join(job.remote_dir, job.name) for job in jobs])
+        for index, job in enumerate(jobs):
             target = _join(job.remote_dir, job.name)
+            if index in clash:
+                # --overwrite is for files that were there before this command started.
+                _fail(job.shown, target, UsageError(
+                    "Not sent: %s and at least one other item of this command would both be "
+                    "sent to %s." % (job.shown, target), hint=_COLLISION_HINT))
+                continue
             if stopped is not None:
                 failures.append(stopped)
                 failed.append(_failure_item(stopped, local=job.shown, remote=target,
@@ -726,6 +744,24 @@ def _cmd_send(ctx: _Context) -> None:
 
 
 # --------------------------------------------------------------------------- pull
+
+def _colliding(keys: Sequence[str]) -> Set[int]:
+    """Positions of the items whose destination, ignoring letter case, is also
+    the destination of another item of the same run."""
+    first: Dict[str, int] = {}
+    clash: Set[int] = set()
+    for index, key in enumerate(keys):
+        key = key.lower()
+        if key in first:
+            clash.update((first[key], index))
+        else:
+            first[key] = index
+    return clash
+
+
+_COLLISION_HINT = ("Transfer them in separate commands with different --to folders, or rename "
+                   "one of them first.")
+
 
 def _local_parts(remote_rel: str) -> Optional[List[str]]:
     parts = [p for p in remote_rel.split("/") if p]
@@ -824,7 +860,14 @@ def _cmd_pull(ctx: _Context) -> None:
 
     word = "would pull" if dry else "pulled"
     stopped: Optional[XPointError] = None
-    for entry, local in jobs:
+    clash = _colliding([os.path.normpath(str(local)) for _, local in jobs])
+    for index, (entry, local) in enumerate(jobs):
+        if index in clash:
+            # --overwrite is for files that were here before this command started.
+            _fail(entry.path, local, LocalPathError(
+                "Not pulled: %s and at least one other item of this command would both be "
+                "saved as %s." % (entry.path, local), hint=_COLLISION_HINT))
+            continue
         if stopped is not None:
             failures.append(stopped)
             failed.append(_failure_item(stopped, remote=entry.path, local=str(local),
@@ -908,13 +951,25 @@ def _cmd_rm(ctx: _Context) -> None:
     client = ctx.connect()
     plans: List[Tuple[List[str], List[str]]] = []      # (files, folders deepest first)
     seen: Set[str] = set()
+    found: List[Tuple[str, RemoteEntry]] = []
     for path in paths:
         try:
             _refuse_protected(path, "delete")
             entry = client.stat(path)
             if entry is None:
                 raise _missing(path)
-            if entry.path.lower() in seen:
+            found.append((path, entry))
+        except DeviceUnreachableError:
+            raise
+        except XPointError as exc:
+            _fail(path, exc)
+    # With -r a folder takes everything inside it, so an argument that lies
+    # inside another one is already covered and must not be planned twice.
+    whole = [e.path.lower() + "/" for _, e in found if e.is_dir and args.recursive]
+    for path, entry in found:
+        try:
+            if entry.path.lower() in seen or any(
+                    entry.path.lower().startswith(top) for top in whole):
                 continue
             seen.add(entry.path.lower())
             if not entry.is_dir:
@@ -942,13 +997,16 @@ def _cmd_rm(ctx: _Context) -> None:
     file_count = sum(len(files) for files, _ in plans)
     folder_count = sum(len(folders) for _, folders in plans)
     word = "would delete" if dry else "deleted"
-    stopped = False
+    stopped: Optional[XPointError] = None
     for files, folders in plans:
         broken: List[str] = []
         for path in files + folders:
             is_folder = path in folders
-            if stopped:
-                break
+            if stopped is not None:
+                failures.append(stopped)
+                failed.append(_failure_item(
+                    stopped, path=path, message="Not attempted: the reader stopped answering."))
+                continue
             try:
                 if is_folder and any(b.lower().startswith(path.lower() + "/") for b in broken):
                     raise DeviceError("%s was not deleted because something inside it could "
@@ -966,7 +1024,7 @@ def _cmd_rm(ctx: _Context) -> None:
                 broken.append(path)
                 _fail(path, exc)
                 if isinstance(exc, DeviceUnreachableError):
-                    stopped = True
+                    stopped = exc
     if dry:
         ctx.info("Dry run, nothing was deleted: %s and %s would be removed."
                  % (_plural(file_count, "file"), _plural(folder_count, "folder")))
@@ -990,6 +1048,13 @@ def _cmd_mv(ctx: _Context) -> None:
     src_parent, src_name = split_remote(source.path)
 
     dst_entry = client.stat(dst)
+    into_folder = dst != "/" and args.dst.rstrip().endswith("/")   # "DST/" means a folder
+    if into_folder and dst_entry is None:
+        raise NotFoundError("Cannot move into %s/: that folder does not exist on the reader. "
+                            "Create it first with: xpoint mkdir -p %s" % (dst, dst))
+    if into_folder and not dst_entry.is_dir:
+        raise DeviceError("Cannot move into %s/: %s is a file, not a folder."
+                          % (dst, dst_entry.path))
     if dst_entry is not None and dst_entry.is_dir and dst_entry.path.lower() != source.path.lower():
         target_parent, target_name = dst_entry.path, src_name
     else:
@@ -1004,8 +1069,16 @@ def _cmd_mv(ctx: _Context) -> None:
     target = join_remote(target_parent, target_name)
     ctx.result.update(source=source.path, destination=target)
 
-    if target.lower() == source.path.lower() and target != source.path and not source.is_dir:
-        pass        # only the letter case changes: let the reader decide
+    if target.lower() == source.path.lower() and target != source.path:
+        # The card ignores letter case, so the reader finds the item itself
+        # under the new name and answers "already exists".
+        _, middle = split_remote(source.path)
+        middle = join_remote(src_parent, "tmp-" + middle)
+        raise UsageError(
+            "The reader cannot rename %s to %s in one step: the two names differ only in "
+            "letter case, which the SD card ignores. Nothing was changed." % (source.path, target),
+            hint="Rename in two steps through another name: xpoint mv %s %s, then xpoint mv %s %s."
+                 % (source.path, middle, middle, target))
     elif target.lower() == source.path.lower():
         raise UsageError("%s is already there: the source and the destination are the same."
                          % source.path)
@@ -1542,9 +1615,15 @@ def _fail(ctx: _Context, code: str, message: str, hint: str, exit_code: int) -> 
     message, hint = _brief(message), _brief(hint)
     ctx.error("error: %s" % message)
     ctx.error("hint: %s" % hint)
-    _emit_json(ctx, False, {"error": code, "message": message, "hint": hint,
-                            "exit_code": exit_code})
+    try:
+        _emit_json(ctx, False, {"error": code, "message": message, "hint": hint,
+                                "exit_code": exit_code})
+    except BrokenPipeError:
+        _silence_stdout()       # nobody is reading; the exit code still says it failed
     return exit_code
+
+
+_CHANGING_COMMANDS = frozenset(["send", "pull", "rm", "mv", "mkdir", "settings"])
 
 
 def _silence_stdout() -> None:
