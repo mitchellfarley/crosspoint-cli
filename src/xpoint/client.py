@@ -4,6 +4,11 @@ The wire protocol is described in ``docs/device-api.md``. The device serves
 one request at a time, so this client opens a new connection per request,
 never works in parallel, and puts a timeout on every socket operation.
 
+Nothing the device sends is trusted: every reply is read up to a fixed size,
+small requests have an overall deadline as well as per-operation timeouts,
+transfers must keep making progress, and a download never writes more bytes
+than the device announced.
+
 Nothing here deletes or overwrites anything on the device unless the caller
 asks for exactly that (``delete()``, or ``overwrite=True`` on an upload).
 """
@@ -11,12 +16,13 @@ asks for exactly that (``delete()``, or ``overwrite=True`` on an upload).
 from __future__ import annotations
 
 import http.client
-import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import socket
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -79,6 +85,12 @@ TRANSFER_TIMEOUT = 60.0         # per socket operation during upload/download
 SYSTEM_NAMES = ("System Volume Information", "XTCache")
 FAT_FORBIDDEN_CHARS = '\\/:*?"<>|'
 MIN_TESTED_VERSION = (2, 1, 0)
+MAX_STATUS_BYTES = 1024 * 1024            # largest /api/status reply accepted
+MAX_REPLY_BYTES = 8 * 1024 * 1024         # largest listing/settings reply accepted
+MAX_TEXT_BYTES = 64 * 1024                # largest plain-text or error reply read
+MAX_DOWNLOAD_BYTES = 4 * 1024 ** 3        # default download cap (the FAT32 file limit)
+WALK_MAX_DEPTH = 32                       # deepest folder nesting walk() follows
+WALK_MAX_ENTRIES = 100000                 # most entries one walk() will report
 
 ProgressCallback = Callable[[int, int], None]     # (bytes_done, bytes_total)
 
@@ -86,7 +98,10 @@ _USER_AGENT = "xpoint/" + __version__
 _RETRY_PAUSES = (0.5, 1.5)
 _UPLOAD_CHUNK = 16 * 1024
 _DOWNLOAD_CHUNK = 64 * 1024
-_MAX_ERROR_BODY = 64 * 1024
+_DEADLINE_FACTOR = 3            # a small request may take this many timeouts in total
+_MIN_PROGRESS = 16 * 1024       # bytes a transfer must move per transfer_timeout
+_MAX_PATH_BYTES = 1024          # longest path walk() accepts from a listing
+_MAX_SAID = 300                 # device text quoted in an error message
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 _SYSTEM_NAMES_FOLDED = tuple(name.casefold() for name in SYSTEM_NAMES)
 
@@ -97,8 +112,13 @@ _log = logging.getLogger("xpoint")
 # data classes
 # ---------------------------------------------------------------------------
 
+def _clean(text: str) -> str:
+    """Make device-supplied text encodable (JSON can smuggle in lone surrogates)."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _opt_str(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) else None
+    return _clean(value) if isinstance(value, str) else None
 
 
 def _opt_int(value: Any) -> Optional[int]:
@@ -106,9 +126,27 @@ def _opt_int(value: Any) -> Optional[int]:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float) and value == int(value):
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
         return int(value)
     return None
+
+
+def _parse_json(data: bytes) -> Any:
+    """Decode a JSON reply; None when it is not JSON a sane device would send."""
+    try:
+        return json.loads(data.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError, OverflowError, MemoryError):
+        return None
+
+
+def _content_length(value: Optional[str]) -> Optional[int]:
+    """Parse a Content-Length header strictly; None when absent or odd."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value or len(value) > 18 or not (value.isascii() and value.isdigit()):
+        return None
+    return int(value)
 
 
 @dataclass(frozen=True)
@@ -157,7 +195,7 @@ class DeviceStatus:
             serial = None
         fonts = data.get("embeddedFonts")
         return cls(
-            version=data["version"],
+            version=_clean(data["version"]),
             firmware_family=_opt_str(data.get("firmwareFamily")),
             device=_opt_str(data.get("device")),
             ip=_opt_str(data.get("ip")),
@@ -239,28 +277,34 @@ class Setting:
         value = data.get("value")
         if isinstance(value, bool):
             value = int(value)
-        elif isinstance(value, float) and value == int(value):
-            value = int(value)
-        elif not isinstance(value, (int, str)):
+        elif isinstance(value, float):
+            value = _opt_int(value)
+        elif isinstance(value, str):
+            value = _clean(value)
+        elif not isinstance(value, int):
             value = None
         options = data.get("options")
         if isinstance(options, list):
-            options = [str(item) for item in options]
+            options = [_clean(str(item)) for item in options]
         else:
             options = None
         has_password = data.get("hasPassword")
-        key = data["key"]
+        if isinstance(has_password, bool):
+            value = None            # a secret is never kept, even if the device sends it
+        else:
+            has_password = None
+        key = _clean(data["key"])
         return cls(
             key=key,
-            name=data["name"] if isinstance(data.get("name"), str) else key,
+            name=_opt_str(data.get("name")) or key,
             category=_opt_str(data.get("category")),
-            type=data["type"] if isinstance(data.get("type"), str) else "string",
+            type=_opt_str(data.get("type")) or "string",
             value=value,
             options=options,
             min=_opt_int(data.get("min")),
             max=_opt_int(data.get("max")),
             step=_opt_int(data.get("step")),
-            has_password=has_password if isinstance(has_password, bool) else None,
+            has_password=has_password,
         )
 
 
@@ -396,7 +440,7 @@ def _error_for_response(status: int, text: str, *, method: str, path: str, actio
 
     ``action`` completes the sentence "Cannot <action>", e.g. "delete /Books/a.epub".
     """
-    said = " (the reader said: {0})".format(text) if text else ""
+    said = " (the reader said: {0})".format(text[:_MAX_SAID]) if text else ""
     kind = DeviceError
     reason = "the reader answered with error {0}".format(status)
     if status == 500 and path.split("?", 1)[0] == "/delete":
@@ -422,7 +466,80 @@ def _error_for_response(status: int, text: str, *, method: str, path: str, actio
     elif status == 400 and text.startswith("Cannot write protected"):
         kind, reason = ProtectedPathError, "the reader protects that item"
     message = "Cannot {0}: {1}{2}.".format(action, reason, said)
-    return kind(message, status=status, method=method, path=path, device_message=text or None)
+    return kind(message, status=status, method=method, path=path,
+                device_message=text[:_MAX_SAID] or None)
+
+
+# ---------------------------------------------------------------------------
+# bounded network plumbing
+# ---------------------------------------------------------------------------
+
+class _DeadlineSocket(socket.socket):
+    """A socket whose operations respect an overall deadline as well as the
+    per-operation timeout, so a peer that drips one byte at a time cannot
+    keep a request alive for ever."""
+
+    op_timeout: float = DEFAULT_TIMEOUT
+    deadline: Optional[float] = None        # time.monotonic() value, or None
+
+    def _arm(self) -> None:
+        limit = self.op_timeout
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("overall deadline exceeded")
+            limit = min(limit, remaining)
+        self.settimeout(limit)
+
+    def recv(self, *args: Any, **kwargs: Any) -> bytes:
+        self._arm()
+        return super().recv(*args, **kwargs)
+
+    def recv_into(self, *args: Any, **kwargs: Any) -> int:
+        self._arm()
+        return super().recv_into(*args, **kwargs)
+
+    def send(self, *args: Any, **kwargs: Any) -> int:
+        self._arm()
+        return super().send(*args, **kwargs)
+
+    def sendall(self, *args: Any, **kwargs: Any) -> None:
+        self._arm()
+        return super().sendall(*args, **kwargs)
+
+
+class _Connection(http.client.HTTPConnection):
+    """HTTPConnection that talks through a :class:`_DeadlineSocket`."""
+
+    xp_deadline: Optional[float] = None
+    xp_sock: Optional[_DeadlineSocket] = None
+
+    def connect(self) -> None:
+        super().connect()
+        raw = self.sock
+        wrapped = _DeadlineSocket(raw.family, raw.type, raw.proto, fileno=raw.detach())
+        wrapped.op_timeout = self.timeout
+        wrapped.deadline = self.xp_deadline
+        self.sock = wrapped
+        self.xp_sock = wrapped      # http.client drops self.sock once the reply starts
+
+
+class _ReplyTooLarge(Exception):
+    """The peer sent more than the cap for this kind of reply."""
+
+
+def _read_limited(response: http.client.HTTPResponse, limit: int) -> bytes:
+    """Read a reply body of at most ``limit`` bytes, one socket read at a time."""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read1(min(_DOWNLOAD_CHUNK, limit + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            raise _ReplyTooLarge()
+        chunks.append(chunk)
 
 
 # ---------------------------------------------------------------------------
@@ -475,9 +592,15 @@ class DeviceClient:
 
     # --- low level -----------------------------------------------------------
 
-    def _connect(self, timeout: float) -> http.client.HTTPConnection:
-        """Open a TCP connection or raise DeviceUnreachableError."""
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+    def _connect(self, timeout: float, deadline: Optional[float]) -> _Connection:
+        """Open a TCP connection or raise DeviceUnreachableError.
+
+        ``deadline`` (a ``time.monotonic()`` value or None) bounds everything
+        sent and received on the connection; ``conn.xp_sock.deadline`` can be
+        moved while a transfer makes progress.
+        """
+        conn = _Connection(self.host, self.port, timeout=timeout)
+        conn.xp_deadline = deadline
         try:
             conn.connect()
         except (OSError, UnicodeError) as exc:
@@ -508,16 +631,23 @@ class DeviceClient:
         body: Optional[bytes] = None,
         headers: Optional[Mapping[str, str]] = None,
         timeout: Optional[float] = None,
+        max_bytes: int = MAX_REPLY_BYTES,
     ) -> Tuple[int, Dict[str, str], bytes]:
         """One HTTP exchange, never retried.
 
         ``path`` is an already-encoded URL path; ``query`` values are encoded
-        here. Header names in the returned dict are lower-case. Raises only
-        connection-level errors (DeviceUnreachableError, or TransferError when
-        the reply was cut short or unreadable); never raises for an HTTP status.
+        here. Header names in the returned dict are lower-case. The whole
+        exchange must finish within three times ``timeout``, and the reply
+        body may be at most ``max_bytes`` long.
+
+        Never raises for an HTTP status. Raises DeviceUnreachableError for
+        connection failures and timeouts, TransferError when the reply was
+        cut short or unreadable, and DeviceError when it is larger than
+        ``max_bytes``.
         """
         url = _build_url(path, query)
-        conn = self._connect(self.timeout if timeout is None else timeout)
+        timeout = self.timeout if timeout is None else timeout
+        conn = self._connect(timeout, time.monotonic() + _DEADLINE_FACTOR * timeout)
         try:
             try:
                 self._start(conn, method, url, headers)
@@ -528,9 +658,16 @@ class DeviceClient:
                         conn.putheader("Content-Length", "0")
                 conn.endheaders(body if body else None)
                 response = conn.getresponse()
-                data = response.read()
+                data = _read_limited(response, max_bytes)
                 reply_headers = {name.lower(): value for name, value in response.getheaders()}
                 return response.status, reply_headers, data
+            except _ReplyTooLarge:
+                raise DeviceError(
+                    "The reply from {0} to {1} {2} is implausibly large (over {3} bytes); "
+                    "it was not read.".format(self.host, method, path, max_bytes),
+                    status=None, method=method, path=path,
+                    hint="Check that the address belongs to a CrossPoint reader.",
+                ) from None
             except http.client.InvalidURL as exc:
                 raise UsageError("Invalid request path {0!r}.".format(url)) from exc
             except OSError as exc:      # includes timeouts, resets, RemoteDisconnected
@@ -539,7 +676,7 @@ class DeviceClient:
                 raise TransferError(
                     "The reader's reply to {0} {1} was cut short.".format(method, path)
                 ) from exc
-            except http.client.HTTPException as exc:
+            except (http.client.HTTPException, ValueError) as exc:     # ValueError: absurd header values
                 raise TransferError(
                     "The reply from {0} to {1} {2} could not be understood.".format(self.host, method, path)
                 ) from exc
@@ -547,12 +684,13 @@ class DeviceClient:
             conn.close()
 
     def _get(self, path: str, *, query: Optional[Mapping[str, str]] = None,
-             timeout: Optional[float] = None) -> Tuple[int, Dict[str, str], bytes]:
+             timeout: Optional[float] = None,
+             max_bytes: int = MAX_REPLY_BYTES) -> Tuple[int, Dict[str, str], bytes]:
         """Read-only GET with up to ``retries`` extra attempts on connection failure."""
         attempt = 0
         while True:
             try:
-                return self.request("GET", path, query=query, timeout=timeout)
+                return self.request("GET", path, query=query, timeout=timeout, max_bytes=max_bytes)
             except DeviceUnreachableError:
                 if attempt >= self.retries:
                     raise
@@ -565,6 +703,7 @@ class DeviceClient:
         status, _, data = self.request(
             "POST", path, body=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
+            max_bytes=MAX_TEXT_BYTES,
         )
         text = _text(data)
         if status >= 400:
@@ -576,15 +715,12 @@ class DeviceClient:
     def status(self) -> DeviceStatus:
         """``GET /api/status``. Raises NotCrossPointError when something else answers."""
         try:
-            status, _, data = self._get("/api/status")
-        except TransferError as exc:
+            status, _, data = self._get("/api/status", max_bytes=MAX_STATUS_BYTES)
+        except (TransferError, DeviceError) as exc:     # cut short, unreadable or oversized
             raise self._not_crosspoint() from exc
         if status != 200:
             raise self._not_crosspoint()
-        try:
-            parsed = json.loads(data.decode("utf-8", errors="replace"))
-        except ValueError:
-            raise self._not_crosspoint() from None
+        parsed = _parse_json(data)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("version"), str):
             raise self._not_crosspoint()
         return DeviceStatus._from_json(parsed)
@@ -611,10 +747,7 @@ class DeviceClient:
         if status >= 400:
             raise _error_for_response(status, _text(data), method="GET", path="/api/files",
                                       action="list {0}".format(norm))
-        try:
-            parsed = json.loads(data.decode("utf-8", errors="replace"))
-        except ValueError:
-            parsed = None
+        parsed = _parse_json(data)
         if not isinstance(parsed, list):
             raise DeviceError(
                 "The reader's file list for {0} could not be understood.".format(norm),
@@ -625,8 +758,8 @@ class DeviceClient:
             if not isinstance(item, dict):
                 continue
             name = item.get("name")
-            if not isinstance(name, str) or not name or "/" in name:
-                continue
+            if not isinstance(name, str) or not name or "/" in name or name != _clean(name):
+                continue        # not a name that could be sent back to the device
             is_dir = bool(item.get("isDirectory"))
             size = _opt_int(item.get("size")) or 0
             is_epub = item.get("isEpub")
@@ -664,26 +797,44 @@ class DeviceClient:
         parent, name = split_remote(norm)
         return _find(self.list_dir(parent, check_exists=False), name)
 
-    def exists(self, path: str) -> bool:
-        """True if ``path`` is visible on the device."""
-        return self.stat(path) is not None
-
     def walk(self, top: str = "/") -> Iterator[Tuple[str, List[RemoteEntry], List[RemoteEntry]]]:
         """Top-down like ``os.walk``: yields ``(dir_path, subdirs, files)``.
 
         Removing entries from ``subdirs`` in place prunes the walk. Raises
-        NotFoundError if ``top`` is missing.
+        NotFoundError if ``top`` is missing, and DeviceError when the listing
+        is implausible for an SD card: nested deeper than WALK_MAX_DEPTH
+        folders below ``top``, more than WALK_MAX_ENTRIES entries in total, or
+        a path longer than 1024 bytes. A listing that keeps inventing
+        sub-folders therefore ends in an error instead of running for ever.
         """
         norm = normalize_remote_path(top)
-        pending = [(norm, True)]
+        pending = [(norm, 0)]
+        seen = 0
         while pending:
-            current, is_top = pending.pop()
-            entries = self.list_dir(current, check_exists=is_top)
+            current, depth = pending.pop()
+            entries = self.list_dir(current, check_exists=depth == 0)
+            seen += len(entries)
+            if seen > WALK_MAX_ENTRIES:
+                raise self._implausible(norm, "more than {0} entries".format(WALK_MAX_ENTRIES))
             subdirs = [e for e in entries if e.is_dir]
             files = [e for e in entries if not e.is_dir]
             yield current, subdirs, files
             for sub in reversed(subdirs):
-                pending.append((sub.path, False))
+                if depth + 1 > WALK_MAX_DEPTH:
+                    raise self._implausible(
+                        norm, "folders nested more than {0} deep".format(WALK_MAX_DEPTH))
+                if len(sub.path.encode("utf-8")) > _MAX_PATH_BYTES:
+                    raise self._implausible(
+                        norm, "a path longer than {0} bytes".format(_MAX_PATH_BYTES))
+                pending.append((sub.path, depth + 1))
+
+    @staticmethod
+    def _implausible(top: str, what: str) -> DeviceError:
+        return DeviceError(
+            "The listing of {0} is implausible for an SD card ({1}); stopped.".format(top, what),
+            status=None, method="GET", path="/api/files",
+            hint="Check that the address belongs to a CrossPoint reader; list a smaller folder.",
+        )
 
     # --- transfer --------------------------------------------------------------
 
@@ -694,19 +845,30 @@ class DeviceClient:
         *,
         overwrite: bool = False,
         progress: Optional[ProgressCallback] = None,
+        expected_size: Optional[int] = None,
+        max_size: int = MAX_DOWNLOAD_BYTES,
     ) -> int:
         """Download one file (``GET /download``) and return the bytes written.
 
         ``dest`` is a file path, or an existing directory (then the remote
-        base name is used). Data is streamed to ``<dest>.part``, the byte count
-        is checked against Content-Length, and only then is the file renamed
-        into place.
+        base name is used). Data is streamed to a new, exclusively created
+        temporary file next to ``dest`` (``.xpoint-<random>.part``), the byte
+        count is checked against Content-Length, and only then is the file
+        renamed into place. No existing local file is touched before that.
+
+        The device must announce the size (Content-Length). Nothing is
+        written when that size is above ``max_size``, or above
+        ``expected_size`` (the size from the listing, when the caller has
+        one). Never more than the announced size is written, and the transfer
+        is abandoned when it moves less than 16 KiB per ``transfer_timeout``.
 
         Raises:
             LocalPathError: ``dest`` exists and ``overwrite`` is false, or its
                 folder is missing.
-            TransferError: the body was cut short (the ``.part`` file is removed).
-            NotFoundError, ProtectedPathError, DeviceError: the device refused.
+            TransferError: the body was cut short, too long, too slow, or
+                larger than ``expected_size`` (the temporary file is removed).
+            NotFoundError, ProtectedPathError, DeviceError: the device refused,
+                did not announce a size, or announced more than ``max_size``.
         """
         norm = normalize_remote_path(remote_path)
         if norm == "/":
@@ -723,10 +885,11 @@ class DeviceClient:
         folder = os.path.dirname(os.path.abspath(target))
         if not os.path.isdir(folder):
             raise LocalPathError("The folder {0} does not exist on this computer.".format(folder))
-        part = target + ".part"
         url = _build_url("/download", {"path": norm})
-        conn = self._connect(self.transfer_timeout)
-        started = False
+        conn = self._connect(self.transfer_timeout, time.monotonic() + self.transfer_timeout)
+        sock = conn.xp_sock
+        assert sock is not None
+        part: Optional[str] = None
         try:
             try:
                 self._start(conn, "GET", url)
@@ -734,14 +897,14 @@ class DeviceClient:
                 response = conn.getresponse()
             except OSError as exc:
                 raise _unreachable(self.host) from exc
-            except http.client.HTTPException as exc:
+            except (http.client.HTTPException, ValueError) as exc:
                 raise TransferError(
                     "The reply from {0} to the download request could not be understood.".format(self.host)
                 ) from exc
             if response.status != 200:
                 try:
-                    text = _text(response.read(_MAX_ERROR_BODY))
-                except (OSError, http.client.HTTPException):
+                    text = _text(_read_limited(response, MAX_TEXT_BYTES))
+                except (OSError, http.client.HTTPException, _ReplyTooLarge):
                     text = ""
                 if response.status >= 400:
                     raise _error_for_response(response.status, text, method="GET", path="/download",
@@ -749,55 +912,86 @@ class DeviceClient:
                 raise DeviceError(
                     "Cannot download {0}: the reader answered with status {1} instead of the file.".format(
                         norm, response.status),
-                    status=response.status, method="GET", path="/download", device_message=text or None,
+                    status=response.status, method="GET", path="/download",
+                    device_message=text[:_MAX_SAID] or None,
                 )
-            length = response.getheader("Content-Length")
-            total = int(length) if length is not None and length.strip().isdigit() else None
-            done = 0
+            total = _content_length(response.getheader("Content-Length"))
+            if total is None:
+                raise DeviceError(
+                    "Cannot download {0}: the reader did not say how large the file is, "
+                    "so nothing was saved.".format(norm),
+                    status=response.status, method="GET", path="/download",
+                )
+            if total > max_size:
+                raise DeviceError(
+                    "Cannot download {0}: the reader announced {1} bytes, more than the "
+                    "limit of {2} bytes; nothing was saved.".format(norm, total, max_size),
+                    status=response.status, method="GET", path="/download",
+                )
+            if expected_size is not None and total > expected_size:
+                raise TransferError(
+                    "Download of {0} refused: the reader announced {1} bytes but its listing "
+                    "said {2}; nothing was saved.".format(norm, total, expected_size)
+                )
+            part = os.path.join(folder, ".xpoint-{0}.part".format(secrets.token_hex(8)))
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
             try:
-                out = open(part, "wb")
+                out = os.fdopen(os.open(part, flags, 0o666), "wb")
             except OSError as exc:
-                raise LocalPathError("Cannot write {0}: {1}".format(part, exc.strerror or exc)) from exc
-            started = True
-            try:
-                with out:
-                    if progress is not None:
-                        progress(0, total or 0)
-                    while True:
-                        try:
-                            chunk = response.read(_DOWNLOAD_CHUNK)
-                        except (OSError, http.client.HTTPException) as exc:
-                            raise TransferError(
-                                "Download of {0} failed after {1} bytes: {2}.".format(
-                                    norm, done, _CONNECTION_LOST)
-                            ) from exc
-                        if not chunk:
-                            break
-                        try:
-                            out.write(chunk)
-                        except OSError as exc:
-                            raise LocalPathError(
-                                "Cannot write {0}: {1}".format(part, exc.strerror or exc)
-                            ) from exc
-                        done += len(chunk)
-                        if progress is not None:
-                            progress(done, total if total is not None else done)
-                if total is not None and done != total:
-                    raise TransferError(
-                        "Download of {0} was cut short: got {1} of {2} bytes; {3}.".format(
-                            norm, done, total, _CONNECTION_LOST)
-                    )
-                os.replace(part, target)
-                started = False
-            finally:
-                if started:
+                part = None         # not ours: never remove it
+                raise LocalPathError(
+                    "Cannot create a temporary file in {0}: {1}".format(folder, exc.strerror or exc)
+                ) from exc
+            done = 0
+            window = 0              # bytes received since the progress deadline was last moved
+            sock.deadline = time.monotonic() + self.transfer_timeout
+            with out:
+                if progress is not None:
+                    progress(0, total)
+                while True:
                     try:
-                        os.remove(part)
-                    except OSError:
-                        pass
+                        chunk = response.read1(_DOWNLOAD_CHUNK)
+                    except (OSError, http.client.HTTPException, ValueError) as exc:
+                        raise TransferError(
+                            "Download of {0} failed after {1} bytes: {2}.".format(
+                                norm, done, _CONNECTION_LOST)
+                        ) from exc
+                    if not chunk:
+                        break
+                    done += len(chunk)
+                    if done > total:
+                        raise TransferError(
+                            "Download of {0} stopped: the reader sent more than the {1} bytes "
+                            "it announced.".format(norm, total)
+                        )
+                    try:
+                        out.write(chunk)
+                    except OSError as exc:
+                        raise LocalPathError(
+                            "Cannot write to {0}: {1}".format(folder, exc.strerror or exc)
+                        ) from exc
+                    window += len(chunk)
+                    if window >= _MIN_PROGRESS:
+                        window = 0
+                        sock.deadline = time.monotonic() + self.transfer_timeout
+                    if progress is not None:
+                        progress(done, total)
+            if done != total:
+                raise TransferError(
+                    "Download of {0} was cut short: got {1} of {2} bytes; {3}.".format(
+                        norm, done, total, _CONNECTION_LOST)
+                )
+            os.replace(part, target)
+            part = None
             return done
         finally:
             conn.close()
+            if part is not None:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
 
     def upload_file(
         self,
@@ -814,7 +1008,9 @@ class DeviceClient:
         ``name`` defaults to the local base name. The target is looked up
         first: a folder there, or a file there without ``overwrite``, raises
         AlreadyExistsError before any bytes are sent. With ``verify`` the size
-        on the device is compared afterwards (mismatch: TransferError).
+        on the device is compared afterwards (mismatch: TransferError). The
+        upload is abandoned when it moves less than 16 KiB per
+        ``transfer_timeout``.
 
         Raises:
             NotFoundError: ``remote_dir`` is missing.
@@ -828,47 +1024,31 @@ class DeviceClient:
         if name is None:
             name = os.path.basename(os.path.abspath(local))
         validate_name(name)
+        folder = normalize_remote_path(remote_dir)
+        target = join_remote(folder, name)
         try:
             handle = open(local, "rb")
         except OSError as exc:
             raise LocalPathError("Cannot read {0}: {1}".format(local, exc.strerror or exc)) from exc
         with handle:
             size = os.fstat(handle.fileno()).st_size
-            return self._upload(handle, size, remote_dir, name, overwrite, verify, progress)
-
-    def upload_bytes(
-        self,
-        data: bytes,
-        remote_dir: str,
-        name: str,
-        *,
-        overwrite: bool = False,
-        verify: bool = True,
-    ) -> RemoteEntry:
-        """Upload in-memory data as ``remote_dir/name``; same rules as ``upload_file``."""
-        data = bytes(data)
-        return self._upload(io.BytesIO(data), len(data), remote_dir, name, overwrite, verify, None)
-
-    def _upload(self, fileobj: BinaryIO, size: int, remote_dir: str, name: str, overwrite: bool,
-                verify: bool, progress: Optional[ProgressCallback]) -> RemoteEntry:
-        folder = normalize_remote_path(remote_dir)
-        target = join_remote(folder, name)
-        # A hidden folder never shows up in its parent's listing, so its
-        # existence cannot be checked here; the device decides in that case.
-        existing = _find(self.list_dir(folder, check_exists=not is_protected_path(folder)), name)
-        if existing is not None:
-            if existing.is_dir:
-                raise AlreadyExistsError(
-                    "Cannot upload {0}: a folder with that name already exists on the reader.".format(target),
-                    status=None, method="POST", path=target,
-                )
-            if not overwrite:
-                raise AlreadyExistsError(
-                    "Cannot upload {0}: a file with that name already exists on the reader "
-                    "(nothing was sent or replaced).".format(target),
-                    status=None, method="POST", path=target,
-                )
-        self._http_upload(fileobj, size, folder, name, overwrite, progress)
+            # A hidden folder never shows up in its parent's listing, so its
+            # existence cannot be checked here; the device decides in that case.
+            existing = _find(self.list_dir(folder, check_exists=not is_protected_path(folder)), name)
+            if existing is not None:
+                if existing.is_dir:
+                    raise AlreadyExistsError(
+                        "Cannot upload {0}: a folder with that name already exists on the reader.".format(
+                            target),
+                        status=None, method="POST", path=target,
+                    )
+                if not overwrite:
+                    raise AlreadyExistsError(
+                        "Cannot upload {0}: a file with that name already exists on the reader "
+                        "(nothing was sent or replaced).".format(target),
+                        status=None, method="POST", path=target,
+                    )
+            self._http_upload(handle, size, folder, name, overwrite, progress)
         result = RemoteEntry(name=name, path=target, size=size, is_dir=False,
                              is_epub=name.lower().endswith(".epub"))
         if not verify:
@@ -903,7 +1083,9 @@ class DeviceClient:
         if overwrite:
             query["overwrite"] = "1"
         url = _build_url("/upload", query)
-        conn = self._connect(self.transfer_timeout)
+        conn = self._connect(self.transfer_timeout, time.monotonic() + self.transfer_timeout)
+        sock = conn.xp_sock
+        assert sock is not None
         try:
             response = None
             try:
@@ -928,21 +1110,25 @@ class DeviceClient:
                             "The local file for {0} ended after {1} of {2} bytes; the upload was abandoned.".format(
                                 name, sent, size)
                         )
+                    # Each 16 KiB chunk must go out within one transfer_timeout.
+                    sock.deadline = time.monotonic() + self.transfer_timeout
                     conn.send(chunk)
                     sent += len(chunk)
                     if progress is not None:
                         progress(sent, size)
+                # The device answers only after it has stored the whole file.
+                sock.deadline = time.monotonic() + 2 * self.transfer_timeout
                 conn.send(epilogue)
                 response = conn.getresponse()
-                data = response.read(_MAX_ERROR_BODY)
-            except (OSError, http.client.HTTPException) as exc:
+                data = _read_limited(response, MAX_TEXT_BYTES)
+            except (OSError, http.client.HTTPException, ValueError, _ReplyTooLarge) as exc:
                 # The device may have answered before dropping the connection.
                 data = b""
                 if response is None:
                     try:
                         response = conn.getresponse()
-                        data = response.read(_MAX_ERROR_BODY)
-                    except (OSError, http.client.HTTPException):
+                        data = _read_limited(response, MAX_TEXT_BYTES)
+                    except (OSError, http.client.HTTPException, ValueError, _ReplyTooLarge):
                         response = None
                 if response is None or response.status < 400:
                     raise TransferError(
@@ -957,7 +1143,8 @@ class DeviceClient:
         if not 200 <= status < 300:
             raise DeviceError(
                 "Cannot upload {0}: the reader answered with unexpected status {1}.".format(target, status),
-                status=status, method="POST", path="/upload", device_message=_text(data) or None,
+                status=status, method="POST", path="/upload",
+                device_message=_text(data)[:_MAX_SAID] or None,
             )
 
     # --- changes ---------------------------------------------------------------
@@ -1059,7 +1246,7 @@ class DeviceClient:
         if target.casefold().startswith(source.casefold() + "/"):
             raise UsageError("Cannot move {0} into itself ({1}).".format(source, target))
         url = urllib.parse.quote(source, safe="/")
-        status, _, data = self.request("MOVE", url, headers={
+        status, _, data = self.request("MOVE", url, max_bytes=MAX_TEXT_BYTES, headers={
             "Destination": urllib.parse.quote(target, safe="/"),
             "Overwrite": "F",
         })
@@ -1087,10 +1274,7 @@ class DeviceClient:
         if status >= 400:
             raise _error_for_response(status, _text(data), method="GET", path="/api/settings",
                                       action="read the settings")
-        try:
-            parsed = json.loads(data.decode("utf-8", errors="replace"))
-        except ValueError:
-            parsed = None
+        parsed = _parse_json(data)
         if not isinstance(parsed, list):
             raise DeviceError(
                 "The reader's settings list could not be understood.",
@@ -1111,6 +1295,7 @@ class DeviceClient:
         status, _, data = self.request(
             "POST", "/api/settings", body=body,
             headers={"Content-Type": "application/json"}, timeout=LIST_TIMEOUT,
+            max_bytes=MAX_TEXT_BYTES,
         )
         text = _text(data)
         if status >= 400:
