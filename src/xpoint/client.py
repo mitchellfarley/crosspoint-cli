@@ -50,11 +50,9 @@ from .errors import (
     UsageError,
     _unreachable,
 )
-from .ws import ws_upload
 
 __all__ = [
     "DEFAULT_HTTP_PORT",
-    "DEFAULT_WS_PORT",
     "DEFAULT_TIMEOUT",
     "LIST_TIMEOUT",
     "TRANSFER_TIMEOUT",
@@ -75,7 +73,6 @@ __all__ = [
 ]
 
 DEFAULT_HTTP_PORT = 80
-DEFAULT_WS_PORT = 81
 DEFAULT_TIMEOUT = 10.0          # seconds, small requests
 LIST_TIMEOUT = 30.0             # directory listings, settings
 TRANSFER_TIMEOUT = 60.0         # per socket operation during upload/download
@@ -438,8 +435,6 @@ class DeviceClient:
     Args:
         host: IP address or host name (for example ``crosspoint.local``).
         port: HTTP port (80 on a real device).
-        ws_port: WebSocket upload port; ``None`` means 81 when ``port`` is 80,
-            otherwise ``port + 1``.
         timeout: seconds for small requests.
         transfer_timeout: seconds per socket operation during transfers.
         retries: extra attempts for read-only GET requests (status, listings,
@@ -451,7 +446,6 @@ class DeviceClient:
         host: str,
         *,
         port: int = DEFAULT_HTTP_PORT,
-        ws_port: Optional[int] = None,
         timeout: float = DEFAULT_TIMEOUT,
         transfer_timeout: float = TRANSFER_TIMEOUT,
         retries: int = 2,
@@ -463,9 +457,6 @@ class DeviceClient:
             raise UsageError("{0!r} is not a valid reader address.".format(host))
         self.host: str = host
         self.port: int = int(port)
-        if ws_port is None:
-            ws_port = DEFAULT_WS_PORT if self.port == DEFAULT_HTTP_PORT else self.port + 1
-        self.ws_port: int = int(ws_port)
         self.timeout: float = float(timeout)
         self.transfer_timeout: float = float(transfer_timeout)
         self.retries: int = max(0, int(retries))
@@ -480,7 +471,7 @@ class DeviceClient:
         """Nothing to release today: every request uses its own connection."""
 
     def __repr__(self) -> str:
-        return "DeviceClient({0!r}, port={1}, ws_port={2})".format(self.host, self.port, self.ws_port)
+        return "DeviceClient({0!r}, port={1})".format(self.host, self.port)
 
     # --- low level -----------------------------------------------------------
 
@@ -815,19 +806,15 @@ class DeviceClient:
         *,
         name: Optional[str] = None,
         overwrite: bool = False,
-        via: str = "http",
         verify: bool = True,
         progress: Optional[ProgressCallback] = None,
     ) -> RemoteEntry:
-        """Upload one file into an existing remote folder.
+        """Upload one file into an existing remote folder (``POST /upload``).
 
-        ``name`` defaults to the local base name. ``via`` is ``'http'``
-        (``POST /upload``) or ``'ws'`` (WebSocket). The target is looked up
+        ``name`` defaults to the local base name. The target is looked up
         first: a folder there, or a file there without ``overwrite``, raises
         AlreadyExistsError before any bytes are sent. With ``verify`` the size
         on the device is compared afterwards (mismatch: TransferError).
-        ``'ws'`` cannot overwrite, so when the target exists and ``overwrite``
-        is true the upload uses ``'http'`` instead.
 
         Raises:
             NotFoundError: ``remote_dir`` is missing.
@@ -847,7 +834,7 @@ class DeviceClient:
             raise LocalPathError("Cannot read {0}: {1}".format(local, exc.strerror or exc)) from exc
         with handle:
             size = os.fstat(handle.fileno()).st_size
-            return self._upload(handle, size, remote_dir, name, overwrite, via, verify, progress)
+            return self._upload(handle, size, remote_dir, name, overwrite, verify, progress)
 
     def upload_bytes(
         self,
@@ -856,17 +843,14 @@ class DeviceClient:
         name: str,
         *,
         overwrite: bool = False,
-        via: str = "http",
         verify: bool = True,
     ) -> RemoteEntry:
         """Upload in-memory data as ``remote_dir/name``; same rules as ``upload_file``."""
         data = bytes(data)
-        return self._upload(io.BytesIO(data), len(data), remote_dir, name, overwrite, via, verify, None)
+        return self._upload(io.BytesIO(data), len(data), remote_dir, name, overwrite, verify, None)
 
     def _upload(self, fileobj: BinaryIO, size: int, remote_dir: str, name: str, overwrite: bool,
-                via: str, verify: bool, progress: Optional[ProgressCallback]) -> RemoteEntry:
-        if via not in ("http", "ws"):
-            raise UsageError("Unknown upload method {0!r}; use 'http' or 'ws'.".format(via))
+                verify: bool, progress: Optional[ProgressCallback]) -> RemoteEntry:
         folder = normalize_remote_path(remote_dir)
         target = join_remote(folder, name)
         # A hidden folder never shows up in its parent's listing, so its
@@ -884,12 +868,7 @@ class DeviceClient:
                     "(nothing was sent or replaced).".format(target),
                     status=None, method="POST", path=target,
                 )
-            via = "http"            # the WebSocket protocol never overwrites
-        if via == "ws":
-            ws_upload(self.host, self.ws_port, fileobj, size, name, folder,
-                      timeout=self.transfer_timeout, progress=progress)
-        else:
-            self._http_upload(fileobj, size, folder, name, overwrite, progress)
+        self._http_upload(fileobj, size, folder, name, overwrite, progress)
         result = RemoteEntry(name=name, path=target, size=size, is_dir=False,
                              is_epub=name.lower().endswith(".epub"))
         if not verify:
