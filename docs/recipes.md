@@ -124,6 +124,12 @@ connected). If you really mean to empty the remote folder, add
 `--allow-empty`. A mistyped option such as `--aply` is an error, not a
 silent plan.
 
+The printed plan is for reading. File names in it come from the reader and
+from your disk, so each command is printed with shell quoting, and a name
+containing spaces or shell syntax cannot turn into something else. To carry
+the plan out, run the script again with `--apply`, which passes every name to
+`xpoint` as a single argument; do not paste or pipe the plan into a shell.
+
 ```sh
 python3 mirror.py ~/Books /Books                    # show the plan
 python3 mirror.py ~/Books /Books --apply            # upload new and changed files
@@ -138,7 +144,7 @@ python3 mirror.py ~/Books /Books --delete --apply   # exact mirror
 Without --apply it only prints the plan. With --delete it also removes
 what is on the reader but not in LOCAL_DIR.
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, shlex, subprocess, sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("local_dir", metavar="LOCAL_DIR")
@@ -190,12 +196,13 @@ if args.delete:
     commands += [["rm", "--yes", e["path"]] for e in extra]
 
 for command in commands:
-    print("xpoint " + " ".join(command))
+    print(shlex.join(["xpoint", *command]))  # quoted, so odd file names stay harmless
     if args.apply:
         result = xpoint(*command)
         if not result["ok"]:
             sys.exit("%s: %s %s" % (result["error"], result["message"], result["hint"]))
-print("%d command(s) %s." % (len(commands), "run" if args.apply else "planned; add --apply to run them"))
+print("%d command(s) %s." % (len(commands), "run" if args.apply else "planned; add --apply to run them"),
+      file=sys.stderr)
 ```
 
 Notes:
