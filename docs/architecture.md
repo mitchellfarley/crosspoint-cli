@@ -954,3 +954,48 @@ only. Removed, with nothing in their place:
 A config file that still contains `ws_port` is not an error; the key is
 ignored.
 
+
+## 17. Amendments from the review fixes (core, pull request #32)
+
+Accepted additions and changes to §3, §4, §6 and 16.5. Where they differ
+from earlier text, this section wins.
+
+### 17.1 New error code
+
+| `error` | Exit | Raised as | Default hint |
+|---|---|---|---|
+| `outcome_unknown` | 5 | `OutcomeUnknownError(TransferError)` | Check the result with xpoint ls (or settings get) before repeating the command. |
+
+Raised when the reply to a changing request (any method other than `GET`,
+`HEAD`, `OPTIONS`, `PROPFIND`) is lost after the request was sent: the
+reader may or may not have carried it out. This makes 20 error codes.
+`CHANGE_TIMEOUT = 60.0` is the minimum timeout for those requests.
+
+### 17.2 Limits
+
+| Constant | Value | Applies to |
+|---|---|---|
+| `MAX_STATUS_BYTES` | 1 MiB | `/api/status` reply |
+| `MAX_REPLY_BYTES` | 8 MiB | any buffered reply (`request(max_bytes=…)` default) |
+| `MAX_TEXT_BYTES` | 64 KiB | plain-text replies and error bodies |
+| `MAX_DOWNLOAD_BYTES` | 4 GiB | `download(max_size=…)` default |
+| `WALK_MAX_DEPTH` | 32 | `walk()` folder depth |
+| `WALK_MAX_ENTRIES` | 100000 | `walk()` total entries |
+
+Small requests end within three times `timeout` overall. A transfer must
+move at least 16 KiB per `transfer_timeout` or it fails. Discovery probes at
+most 8 UDP responders.
+
+### 17.3 Signatures and behaviour
+
+- `request(..., max_bytes: int = MAX_REPLY_BYTES)`.
+- `download(..., expected_size: Optional[int] = None, max_size: int = MAX_DOWNLOAD_BYTES)`.
+  A reply without `Content-Length` is refused (`DeviceError`). The temporary
+  file is `.xpoint-<random>.part` in the destination folder (was
+  `<dest>.part`) and is removed on failure.
+- `DeviceClient.exists` and `DeviceClient.upload_bytes` are removed.
+- `validate_name` limits a name to 255 UTF-16 code units (was 255 UTF-8
+  bytes).
+- `Setting.value` is `None` whenever the device sends `hasPassword`.
+- `DiscoveredDevice.hostname` is `None` unless the UDP name matches
+  `[A-Za-z0-9._-]{1,63}`.
