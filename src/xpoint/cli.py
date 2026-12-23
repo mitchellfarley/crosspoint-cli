@@ -953,13 +953,16 @@ def _cmd_rm(ctx: _Context) -> None:
     file_count = sum(len(files) for files, _ in plans)
     folder_count = sum(len(folders) for _, folders in plans)
     word = "would delete" if dry else "deleted"
-    stopped = False
+    stopped: Optional[XPointError] = None
     for files, folders in plans:
         broken: List[str] = []
         for path in files + folders:
             is_folder = path in folders
-            if stopped:
-                break
+            if stopped is not None:
+                failures.append(stopped)
+                failed.append(_failure_item(
+                    stopped, path=path, message="Not attempted: the reader stopped answering."))
+                continue
             try:
                 if is_folder and any(b.lower().startswith(path.lower() + "/") for b in broken):
                     raise DeviceError("%s was not deleted because something inside it could "
@@ -977,7 +980,7 @@ def _cmd_rm(ctx: _Context) -> None:
                 broken.append(path)
                 _fail(path, exc)
                 if isinstance(exc, DeviceUnreachableError):
-                    stopped = True
+                    stopped = exc
     if dry:
         ctx.info("Dry run, nothing was deleted: %s and %s would be removed."
                  % (_plural(file_count, "file"), _plural(folder_count, "folder")))
