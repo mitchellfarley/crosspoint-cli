@@ -1359,7 +1359,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     settings = _add(subs, "settings", _cmd_settings, "Show or change reader settings.",
                     "xpoint settings set sleepTimeoutMinutes=15")
-    actions = settings.add_subparsers(dest="settings_action", metavar="ACTION")
+    actions = settings.add_subparsers(dest="settings_action", metavar="ACTION",
+                                      help="list, get or set")
     _add(actions, "list", _cmd_settings,
          "Show every setting with its current and allowed values.", "xpoint settings list --json")
     sub = _add(actions, "get", _cmd_settings, "Show the value of settings.",
@@ -1421,7 +1422,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 def _run(arguments: List[str]) -> int:
     try:
-        args = build_parser().parse_args(arguments)
+        args, extra = build_parser().parse_known_args(arguments)
+        if extra:
+            raise _ArgumentError("unrecognized arguments: %s" % " ".join(extra),
+                                 getattr(args, "command", None))
         if not getattr(args, "command", None):
             raise _ArgumentError("no command given", None)
         if args.command == "settings" and not args.settings_action:
