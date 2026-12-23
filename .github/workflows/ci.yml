@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# The tests only need to read the repository. No secrets are used.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.13"]
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Standard library only: nothing to install. The fake reader in
+      # tests/mock_device.py listens on 127.0.0.1, and the test suite blocks
+      # every non-loopback connection, so no real network or device is used.
+      - name: Check that every file compiles
+        run: python -m compileall -q src tests
+
+      - name: Run the tests
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests
