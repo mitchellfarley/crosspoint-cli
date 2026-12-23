@@ -48,8 +48,19 @@ class NormalizeRemotePath(unittest.TestCase):
     def test_too_long(self):
         with self.assertRaises(errors.InvalidPathError):
             client.normalize_remote_path("/" + "a" * 300)
-        with self.assertRaises(errors.InvalidPathError):
-            client.normalize_remote_path("/" + "é" * 200)  # 400 UTF-8 bytes
+
+    def test_length_limit_is_255_utf16_units_not_bytes(self):
+        """Issue #27: the card stores long names as UTF-16; 3-byte characters count once."""
+        fits = ("a" * 255, "\u00e9" * 200, "\u00e9" * 255, "\u66f8" * 255, "\u66f8" * 86 + ".epub",
+                "\u0416" * 250 + ".epub", "\U0001F600" * 127)
+        for name in fits:
+            self.assertEqual(client.normalize_remote_path("/Books/" + name), "/Books/" + name, repr(name[:3]))
+            client.validate_name(name)  # does not raise
+        too_long = ("a" * 256, "\u00e9" * 256, "\u66f8" * 256, "\U0001F600" * 128,   # an emoji is two units
+                    "\U0001F600" * 127 + "ab")
+        for name in too_long:
+            with self.assertRaises(errors.InvalidPathError, msg=repr(name[:3])):
+                client.normalize_remote_path("/Books/" + name)
         self.assertEqual(client.normalize_remote_path("/" + "a" * 100), "/" + "a" * 100)
 
 
@@ -124,6 +135,7 @@ class ErrorHierarchy(unittest.TestCase):
             "AlreadyExistsError": ("already_exists", 4), "ProtectedPathError": ("protected_path", 4),
             "DirectoryNotEmptyError": ("directory_not_empty", 4),
             "TransferError": ("transfer_failed", 5), "PartialFailureError": ("partial_failure", 6),
+            "OutcomeUnknownError": ("outcome_unknown", 5),
         }
         hints = set()
         for name, (code, exit_code) in expected.items():
@@ -140,6 +152,8 @@ class ErrorHierarchy(unittest.TestCase):
         self.assertIn("xpoint ls", errors.NotFoundError.hint)
         self.assertIn("--overwrite", errors.AlreadyExistsError.hint)
         self.assertIn("rm -r", errors.DirectoryNotEmptyError.hint)
+        self.assertIn("xpoint ls", errors.OutcomeUnknownError.hint)
+        self.assertTrue(issubclass(errors.OutcomeUnknownError, errors.TransferError))
 
     def test_code_and_hint_can_be_set_per_instance(self):
         exc = errors.UsageError("Refusing to delete 1 item without --yes.", code="confirmation_required",
