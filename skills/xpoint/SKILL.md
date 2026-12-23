@@ -81,6 +81,10 @@ xpoint settings set --json [--dry-run] KEY=VALUE...
 
 - `send --to` defaults to `/` and is created if missing. A folder is sent as
   `DIR/<folder name>/...`. Hidden local files are skipped and reported.
+- `pull` skips, and reports under `skipped`, names that are unsafe to create
+  on a computer (leading dot, trailing dot or space, Windows device names,
+  control characters). It fails an item with `local_path` if `<name>.part`
+  already exists locally.
 - `pull --to` defaults to the current folder; always give a new, empty one. Pulling `/` puts the card's
   contents straight into `DIR`.
 - `rm` without `-r` deletes files and empty folders only.
@@ -112,6 +116,12 @@ Failure:
  "hint": "Re-run with --yes, or use --dry-run to see what would be deleted.",
  "exit_code": 2}
 ```
+
+Standard output is plain ASCII JSON; names are exact once parsed. `message`
+and `hint` are single lines of at most 300 characters. A secret setting's
+`value` is always `null`. `ls -R`, `pull` and `rm -r` stop with
+`device_error` on an impossibly deep, huge or looping folder tree: stop and
+tell the user.
 
 Multi-item commands also return their lists; each `failed` entry has its own
 `error` and `message`, and work that succeeded stays done.

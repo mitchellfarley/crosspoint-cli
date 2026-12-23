@@ -98,7 +98,9 @@ Global options, accepted before or after the command: `--host HOST`,
 ### Success output
 
 Every success object has `"ok": true` and `"command"`. Do not rely on key
-order. Sizes are bytes.
+order. Sizes are bytes. Standard output is plain ASCII: other characters in
+names arrive as `\uXXXX` escapes, and any JSON parser gives back the exact
+name. Names in the lists are exact and complete, so use them as they are.
 
 ```text
 find      {"ok":true,"command":"find","devices":[{"host":"192.168.1.50","hostname":"CrossPoint-Reader-A1B2C3D4E5F6","source":"udp","status":{...}}]}
@@ -123,8 +125,18 @@ Details:
   `-R` the list is flat and every entry carries its full `path`. A folder
   has `"size": 0`. `ls` of a file returns that one entry. An empty folder
   returns `"entries": []`; a missing one is the error `not_found`.
+- `find`: `hostname` is `null` when the device announced something that is
+  not a plain host name.
 - `send` and `pull`: each `skipped` item is `{local, remote, reason}`. With
   `--dry-run`, `sent` or `pulled` lists what would be transferred.
+- `pull` skips, and lists under `skipped`, names that are not safe to create
+  on a computer: names starting with a dot, ending in a dot or space,
+  Windows device names such as `CON` or `NUL`, and names containing control
+  or direction-reversing characters. Tell the user which files were left
+  behind.
+- `pull` fails an item with `local_path` when `<name>.part` already exists
+  in the target folder; `--overwrite` does not cover it. Another reason to
+  pull into a new, empty folder.
 - `mv`: `method` is `rename`, `move` or `dav_move`; you can ignore it.
 - `mkdir`: `created` and `existing` list only the paths you named, not
   parents made by `-p`.
@@ -143,8 +155,8 @@ from the reader and differ between firmware versions and models.
 | `value` | integer | a whole number from `min` to `max` |
 | `string` | text, or `null` for a secret | any text |
 
-A secret string (`"has_password": true` or `false`) can be set but is never
-shown.
+A secret string can be set but is never shown: its `value` is always
+`null`, and `has_password` says whether one is stored.
 
 ### Failure output
 
@@ -161,6 +173,8 @@ shown.
 
 `error` is a stable code from the table below. `message` and `hint` are
 plain sentences whose wording may change; match on `error`, not on text.
+Each is one line of at most 300 characters; anything unprintable that the
+reader put into a `message` is shown as a visible escape such as `\x0a`.
 `command` is `null` when no command could be recognised. Parse standard
 output only: it is always exactly one JSON object. The one thing that may
 appear on standard error with `--json` is a warning about old or forked
@@ -276,6 +290,10 @@ checked procedure is in [docs/recipes.md](docs/recipes.md#stage-a-firmware-updat
   folder that looks empty but will not delete contains hidden files.
 - Replacing a file needs room on the card for both copies until the upload
   ends. A full card is only discovered when a write fails.
+- `ls -R`, `pull` and `rm -r` stop with `device_error` on a folder tree
+  deeper than 32 levels, with more than 100000 items, or that repeats a
+  folder. A real SD card should never trigger this; if it happens, the
+  device is misbehaving, so stop and tell the user.
 - Transfers are slow (a small microcontroller writing to an SD card).
   Downloads cannot resume. Allow minutes for large files and do not set a
   short shell timeout around `send` or `pull`.
