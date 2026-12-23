@@ -14,6 +14,7 @@ from __future__ import annotations
 import configparser
 import os
 import pathlib
+import re
 from dataclasses import dataclass
 from typing import Mapping, Optional, Tuple
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from .errors import DeviceNotFoundError, UsageError
 
 ENV_HOST = "XPOINT_HOST"
 ENV_CONFIG = "XPOINT_CONFIG"
+_HOSTNAME = re.compile(r"[A-Za-z0-9._-]{1,63}\Z")
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,18 @@ class Target:
     port: int
     timeout: float
     source: str  # "flag" | "env" | "config" | "discovery"
+
+
+def safe_hostname(name: Optional[str]) -> Optional[str]:
+    """The host name from a discovery reply, or None unless it looks like one.
+
+    The reply comes from whatever answered the broadcast, so anything that is
+    not a plain host name (letters, digits, dot, dash, underscore; at most 63
+    characters) is dropped rather than shown.
+    """
+    if name and _HOSTNAME.match(name):
+        return name
+    return None
 
 
 def config_path(env: Optional[Mapping[str, str]] = None) -> pathlib.Path:
@@ -207,8 +221,9 @@ def resolve_target(*, host: Optional[str] = None, port: Optional[int] = None,
                 "wait until it shows an address, then try again, or give that address with "
                 "--host (for example --host 192.168.1.50).")
         if len(devices) > 1:
-            listing = ", ".join(
-                "%s (%s)" % (d.host, d.hostname) if d.hostname else d.host for d in devices)
+            names = [safe_hostname(d.hostname) for d in devices]
+            listing = ", ".join("%s (%s)" % (d.host, name) if name else d.host
+                                for d, name in zip(devices, names))
             raise DeviceNotFoundError(
                 "Found %d readers: %s." % (len(devices), listing),
                 code="multiple_devices",
