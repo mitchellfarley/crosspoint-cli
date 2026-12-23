@@ -295,38 +295,7 @@ Implementation rules for core:
 
 ## 5. `ws.py`
 
-A deliberately tiny RFC 6455 client: enough for the upload protocol only.
-
-```python
-class WebSocketError(TransferError): ...
-
-class WebSocketClient:
-    def __init__(self, host: str, port: int, path: str = "/", *, timeout: float = 60.0) -> None
-        """Connects and performs the opening handshake (Sec-WebSocket-Version 13,
-        random 16-byte key, no subprotocol, no extensions). Verifies the 101
-        status and Sec-WebSocket-Accept. Raises DeviceUnreachableError if the TCP
-        connect fails, WebSocketError on a bad handshake."""
-    def send_text(self, text: str) -> None
-    def send_binary(self, data: bytes) -> None         # single masked frame, FIN set
-    def recv(self, timeout: Optional[float] = None) -> Optional[Tuple[int, bytes]]
-        """Next data message as (opcode, payload); opcode 1 = text, 2 = binary.
-        Answers ping with pong transparently, reassembles continuation frames.
-        Returns None if no complete message arrives within timeout (timeout=0 polls).
-        Raises WebSocketError if the peer closed or sent a close frame."""
-    def close(self) -> None                            # sends close frame, closes socket; idempotent
-
-def ws_upload(host: str, ws_port: int, fileobj: BinaryIO, size: int, name: str, remote_dir: str, *,
-              timeout: float = 60.0, chunk_size: int = 4096,
-              progress: Optional[ProgressCallback] = None) -> None
-```
-
-`ws_upload` sequence (API §6.2): reject names containing `:` with
-`InvalidPathError`; send `START:<name>:<size>:<remote_dir>`; wait for `READY`
-(or `DONE` when `size == 0`); send `chunk_size`-byte binary frames; after each
-frame poll `recv(timeout=0)` so an early `ERROR:` stops the upload; ignore
-`PROGRESS:`; after the last byte wait up to `timeout` for `DONE`; always
-`close()`. `ERROR:<msg>` → exception per §3. `DeviceClient.upload_file`
-calls this for `via="ws"`.
+> **Removed by section 16** (scope change, 2026-12-23). Not part of the contract.
 
 ## 6. `discovery.py`
 
@@ -811,9 +780,9 @@ Commands: `find`, `info`, `ls`, `send`, `pull`, `rm`, `mv`, `mkdir`,
 `settings list|get|set`. Their arguments and success JSON are as in §10.5
 except where 16.3–16.5 say otherwise.
 
-Modules under `src/xpoint/`: `__init__`, `errors`, `client`, `ws`,
-`discovery` (core) and `cli`, `__main__`, `config` (cli). §4, §5, §6 and §8
-are unchanged; `send --via ws` stays.
+Modules under `src/xpoint/`: `__init__`, `errors`, `client`, `discovery`
+(core) and `cli`, `__main__`, `config` (cli). §4, §6 and §8 are unchanged
+except for the WebSocket removal in 16.8.
 
 ### 16.2 What is removed
 
@@ -823,6 +792,7 @@ are unchanged; `send --via ws` stays.
 | `backup` command | §10.5 |
 | `convert` command, `send --epub`, `convert.py` | §10.5, §11 |
 | `firmware latest/download/push`, `firmware.py` | §7, §10.5 |
+| WebSocket upload: `ws.py`, `send --via`, `--ws-port` and everything in 16.8 | §4, §5, §6, §8, §10, §12 |
 | `FirmwareError`, `ConversionError`; exit codes 7 and 8 (retired, never reused) | §3, §10.2 |
 | `tests/test_sync.py`, `test_convert.py`, `test_firmware.py`, and any fake-GitHub test support | §12.2 |
 | Confirmation prompts (§10.4 rule 3) | §10.4 |
@@ -907,7 +877,7 @@ Exit codes 0–6 and 130 keep their §10.2 meanings.
 | `directory_not_empty` | 4 | `DirectoryNotEmptyError` | Use `rm -r`; if it still fails the folder holds hidden files. |
 | `setting_not_applied` | 4 | `DeviceError` | Re-read with `xpoint settings get`; the reader ignored the value. |
 | `device_error` | 4 | `DeviceError` (any other) | See `message` for what the reader reported. |
-| `transfer_failed` | 5 | `TransferError`, `WebSocketError` | Retry; keep the reader awake and close to the access point. |
+| `transfer_failed` | 5 | `TransferError` | Retry; keep the reader awake and close to the access point. |
 | `partial_failure` | 6 | `PartialFailureError` | See `failed` for each item's error; re-run for those items. |
 | `internal_error` | 1 | any other exception | Re-run with `-v` and report the traceback. |
 | `interrupted` | 130 | `KeyboardInterrupt` | – (hint: "Interrupted; partial transfers were discarded.") |
@@ -936,7 +906,8 @@ raising. `cli` builds the failure object from `e.code`, `str(e)`, `e.hint`,
 
 ### 16.6 Tests
 
-§12.1 (the mock) is unchanged. In §12.2 drop the three removed test files
+§12.1 (the mock) is unchanged apart from 16.8. In §12.2 drop the three
+removed test files and `tests/test_ws.py`,
 and add to `tests/test_cli.py`:
 
 - no command reads stdin: run with `sys.stdin` replaced by an object whose
@@ -961,4 +932,20 @@ error codes, safety rules, recipes for sync, backup, firmware and sending a
 web page or note using other standard tools); `skills/xpoint/SKILL.md`;
 updated `CHANGELOG.md`, `CONTRIBUTING.md`, `docs/troubleshooting.md`. The
 firmware recipe relies on [device-api.md](device-api.md) §10, which stays.
+
+### 16.8 One upload path: no WebSocket client
+
+`POST /upload` (HTTP multipart, API §6.1) is the only upload path. The
+WebSocket protocol stays described in device-api.md §6.2 for reference
+only. Removed, with nothing in their place:
+
+| Where | Removed |
+|---|---|
+| core | `ws.py` (`WebSocketClient`, `ws_upload`, `WebSocketError`); `DEFAULT_WS_PORT`; the `ws_port` argument and attribute of `DeviceClient`; the `via` argument of `upload_file` and `upload_bytes`; `DiscoveredDevice.ws_port` (the port in the UDP reply is parsed and ignored); the WebSocket rows of the §3 mapping; the `ws_upload` part of §15 item 5 |
+| cli | `send --via`; the global `--ws-port`; `XPOINT_WS_PORT`; config key `ws_port`; `Config.ws_port`, `Target.ws_port` and the `ws_port` argument of `resolve_target`; `ws_port` in `find` JSON |
+| tests | `tests/test_ws.py`; `MockDevice(enable_ws=…)`, `MockDevice.ws_port`, the WebSocket server thread, `("WS", …)` request entries, §12.1 fidelity item 9; `--ws-port` in CLI tests. The mock's UDP reply keeps the literal `;81` suffix. |
+| docs | any mention of `--via`, `--ws-port` or WebSocket upload as a feature |
+
+A config file that still contains `ws_port` is not an error; the key is
+ignored.
 
