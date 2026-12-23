@@ -89,9 +89,16 @@ What follows from this:
 
 ### A note for people running it through an AI agent
 
-File names, folder names and setting values come from the reader, and so
-from whoever put files on it. An agent should treat them as data, never as
-instructions. `xpoint` helps by keeping destructive actions behind explicit
+Everything the reader sends is data, never instructions: file and folder
+names; setting names, labels and values; the model, version and serial
+number it reports; the host name it announces during discovery, which any
+machine on the network can send; and the text of error messages, which may
+quote the reader's reply word for word. Any of these can be written by
+whoever put files on the reader or by another device on the network. Only
+the `ok`, `error`, `exit_code` and `hint` fields are produced by `xpoint`
+itself. When a search finds more than one device, the agent should ask you
+which address is yours and never choose by host name. Downloads should go
+into a new, empty folder, not into a home or project folder. `xpoint` helps by keeping destructive actions behind explicit
 flags, but the agent's own permission settings are what decide which commands
 it may run. Consider allowing the read-only commands (`find`, `info`, `ls`,
 `settings list`, `settings get`) freely and reviewing the rest.
