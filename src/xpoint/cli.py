@@ -12,13 +12,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import pathlib
 import re
 import sys
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+import unicodedata
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from . import __version__
 from . import config as _config
@@ -65,11 +67,27 @@ def _human_duration(seconds: int) -> str:
     return "%ds" % secs
 
 
+_BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+    + ["COM%d" % n for n in range(1, 10)] + ["LPT%d" % n for n in range(1, 10)])
+
+
 def _safe_local_name(name: str) -> bool:
-    """True when a name reported by the device is safe to create on this computer."""
-    if not name or name in (".", ".."):
+    """True when a name reported by the device is safe to create on this computer.
+
+    Refused: empty names, names starting with a dot (hidden here), names ending
+    in a dot or a space, names Windows reserves for devices (CON, NUL, COM1 ...,
+    with or without an extension), and names holding a character that is not
+    allowed on the card, a control character, or a character that reverses
+    the direction of the text around it.
+    """
+    if not name or name[0] == "." or name[-1] in ". ":
         return False
-    return not any(ch in FAT_FORBIDDEN_CHARS or ord(ch) < 0x20 for ch in name)
+    if name.split(".", 1)[0].rstrip(" ").upper() in _RESERVED_NAMES:
+        return False
+    return not any(ch in FAT_FORBIDDEN_CHARS or ch in _BIDI_CONTROLS
+                   or unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in name)
 
 
 def _refuse_protected(path: str, action: str) -> None:
@@ -78,6 +96,84 @@ def _refuse_protected(path: str, action: str) -> None:
         raise ProtectedPathError(
             "Refusing to %s %s: it is a hidden or system item (a name starting with '.', or a "
             "folder the reader protects). xpoint does not change those." % (action, path))
+
+
+_MAX_MESSAGE = 300
+
+
+def _show(text: str) -> str:
+    """Text made safe to print on one line.
+
+    File names, error replies and status fields come from the reader (or from
+    whatever answers in its place). Control characters, terminal escapes,
+    invisible and direction-changing characters and unpaired surrogates are
+    replaced by a visible escape such as ``\\x1b`` so they cannot forge extra
+    output lines or drive the terminal.
+    """
+    if text.isprintable():
+        return text
+    parts = []
+    for ch in text:
+        if ch.isprintable():
+            parts.append(ch)
+        else:
+            code = ord(ch)
+            parts.append("\\x%02x" % code if code < 0x100 else
+                         "\\u%04x" % code if code < 0x10000 else "\\U%08x" % code)
+    return "".join(parts)
+
+
+def _brief(text: str) -> str:
+    """An error message or hint: safe to print and capped in length."""
+    shown = _show(text)
+    if len(shown) > _MAX_MESSAGE:
+        shown = shown[:_MAX_MESSAGE - 16].rstrip() + " ... (shortened)"
+    return shown
+
+
+def _print(line: str, stream: Any) -> None:
+    """Print one line for people; nothing device-supplied reaches the terminal raw."""
+    line = _show(line)
+    try:
+        print(line, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
+
+
+def _print_traceback() -> None:
+    """The current traceback for -v, line by line through _print: the text of
+    an error can quote the reader."""
+    for line in traceback.format_exc().splitlines():
+        _print(line, sys.stderr)
+
+
+# Limits for walking the reader's folders. A real FAT card cannot hold paths
+# this deep or this long; a listing that claims otherwise is broken or hostile.
+_MAX_WALK_DEPTH = 32
+_MAX_WALK_PATH = 1024
+_MAX_WALK_ENTRIES = 100000
+
+
+def _walk(client: DeviceClient, top: str) -> Iterator[Tuple[str, List[RemoteEntry], List[RemoteEntry]]]:
+    """DeviceClient.walk with a depth limit, a size limit and a cycle guard, so
+    ls -R, pull and rm -r always end, whatever the listing claims."""
+    base_depth = top.rstrip("/").count("/")
+    seen: Set[str] = set()
+    entries = 0
+    for dir_path, subdirs, files in client.walk(top):
+        key = dir_path.lower()
+        entries += len(subdirs) + len(files)
+        if (key in seen or dir_path.rstrip("/").count("/") - base_depth > _MAX_WALK_DEPTH
+                or len(dir_path) > _MAX_WALK_PATH or entries > _MAX_WALK_ENTRIES):
+            raise DeviceError(
+                "The reader's listing of %s is implausibly deep or large (more than %d levels, "
+                "%d items, or a folder listed twice), so xpoint stopped reading it."
+                % (top, _MAX_WALK_DEPTH, _MAX_WALK_ENTRIES),
+                hint="Check that the address is really the reader; list one folder at a time "
+                     "with xpoint ls.")
+        seen.add(key)
+        yield dir_path, subdirs, files
 
 
 class _Failed(XPointError):
@@ -93,7 +189,7 @@ def _failure_item(exc: XPointError, message: Optional[str] = None, **fields: Any
     """One entry of a ``failed`` list: the item's path fields plus error code and message."""
     item = dict(fields)
     item["error"] = exc.code
-    item["message"] = message or str(exc)
+    item["message"] = _brief(message or str(exc))
     return item
 
 
@@ -106,7 +202,7 @@ def _finish_multi(ctx: "_Context", failures: Sequence[XPointError], succeeded: i
     if succeeded == 0 and len(failures) == 1:
         raise _Failed(str(first), first)
     for failure in failures:
-        ctx.error("failed: %s" % failure)
+        ctx.error("failed: %s" % _brief(str(failure)))
     if succeeded == 0 and len({f.code for f in failures}) == 1:
         raise _Failed("All %d items failed." % len(failures), first)
     raise PartialFailureError("%d of %d items failed." % (len(failures), len(failures) + succeeded))
@@ -116,6 +212,7 @@ class _Progress:
     """A single self-overwriting progress line on stderr."""
 
     def __init__(self, label: str) -> None:
+        label = _show(label)
         self.label = label if len(label) <= 32 else label[:29] + "..."
         self.started = time.monotonic()
         self.last = 0.0
@@ -153,7 +250,7 @@ class _StderrHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            print("[xpoint] " + record.getMessage(), file=sys.stderr)
+            _print("[xpoint] " + record.getMessage(), sys.stderr)
         except Exception:  # noqa: BLE001 - logging must never break a command
             pass
 
@@ -176,26 +273,26 @@ class _Context:
     def out(self, line: str = "") -> None:
         """A result line for people (stdout). Silent in --json mode."""
         if not self.json:
-            print(line, file=sys.stdout)
+            _print(line, sys.stdout)
 
     def info(self, line: str) -> None:
         """An informational line (stderr). Silent with --quiet or --json."""
         if not self.quiet and not self.json:
-            print(line, file=sys.stderr)
+            _print(line, sys.stderr)
 
     def warn(self, line: str) -> None:
         """A warning (stderr), also in --json mode; only --quiet silences it."""
         if not self.quiet:
-            print("warning: " + line, file=sys.stderr)
+            _print("warning: " + line, sys.stderr)
 
     def error(self, line: str) -> None:
         """A line about a failure (stderr). Silent in --json mode: the JSON object says it."""
         if not self.json:
-            print(line, file=sys.stderr)
+            _print(line, sys.stderr)
 
     def debug(self, line: str) -> None:
         if self.verbose:
-            print("[xpoint] " + line, file=sys.stderr)
+            _print("[xpoint] " + line, sys.stderr)
 
     def progress(self, label: str) -> Optional[_Progress]:
         if self.quiet or self.json:
@@ -327,7 +424,12 @@ def _cmd_find(ctx: _Context) -> None:
         devices = _discovery.discover(timeout=seconds, http_port=port)
     else:
         devices = _discovery.discover(timeout=seconds)
-    ctx.result["devices"] = [d.to_dict() for d in devices]
+    found = []
+    for device in devices:
+        item = device.to_dict()
+        item["hostname"] = _config.safe_hostname(device.hostname)
+        found.append(item)
+    ctx.result["devices"] = found
     if not devices:
         raise DeviceNotFoundError(
             "No reader was found on this network. Wake the reader, open File Transfer and wait "
@@ -342,8 +444,9 @@ def _cmd_find(ctx: _Context) -> None:
             mode = {"STA": "on Wi-Fi", "AP": "hotspot"}.get(status.mode or "", status.mode or "")
             if mode:
                 parts.append(mode)
-        if device.hostname:
-            parts.append(device.hostname)
+        hostname = _config.safe_hostname(device.hostname)
+        if hostname:
+            parts.append(hostname)
         ctx.out("  ".join(parts))
 
 
@@ -411,7 +514,7 @@ def _cmd_ls(ctx: _Context) -> None:
     if not entry.is_dir:
         entries = [entry]
     elif args.recursive:
-        for _dir, subdirs, files in client.walk(entry.path):
+        for _dir, subdirs, files in _walk(client, entry.path):
             entries.extend(subdirs)
             entries.extend(files)
     else:
@@ -639,13 +742,17 @@ def _collect_remote_files(client: DeviceClient, top: RemoteEntry
     folders: List[List[str]] = []
     unsafe: List[str] = []
     base = "" if top.path == "/" else top.path
-    for dir_path, _subdirs, dir_files in client.walk(top.path):
+    for dir_path, subdirs, dir_files in _walk(client, top.path):
         rel = dir_path[len(base):].strip("/")
         parts = _local_parts(rel)
         if parts is None:
             unsafe.append(dir_path)
+            subdirs[:] = []
             continue
         folders.append(parts)
+        # Do not even read folders that will not be created here.
+        unsafe.extend(d.path for d in subdirs if not _safe_local_name(d.name))
+        subdirs[:] = [d for d in subdirs if _safe_local_name(d.name)]
         for entry in dir_files:
             if not _safe_local_name(entry.name):
                 unsafe.append(entry.path)
@@ -736,6 +843,14 @@ def _cmd_pull(ctx: _Context) -> None:
                     raise LocalPathError(
                         "%s already exists on this computer. Use --overwrite to replace it or "
                         "--skip-existing to leave it." % local)
+            part = local.with_name(local.name + ".part")
+            if os.path.lexists(str(part)):
+                # The download is staged under this name; never write over or through it.
+                raise LocalPathError(
+                    "Cannot save %s: %s already exists on this computer, and xpoint needs that "
+                    "name for its temporary file. --overwrite does not cover it."
+                    % (entry.path, part),
+                    hint="Move or remove that .part file, or pull into another folder with --to.")
             size = entry.size
             if not dry:
                 progress = ctx.progress(entry.name)
@@ -808,7 +923,7 @@ def _cmd_rm(ctx: _Context) -> None:
             if args.recursive:
                 files: List[str] = []
                 folders: List[str] = []
-                for dir_path, _subdirs, dir_files in client.walk(entry.path):
+                for dir_path, _subdirs, dir_files in _walk(client, entry.path):
                     folders.append(dir_path)
                     files.extend(f.path for f in dir_files)
                 folders.sort(key=lambda p: (-p.count("/"), p.lower()))
@@ -997,6 +1112,15 @@ def _is_secret(setting: Setting) -> bool:
     return setting.has_password is not None
 
 
+def _setting_json(setting: Setting) -> Dict[str, Any]:
+    """One setting for --json. The value of a secret setting is never included,
+    whatever the reader sent; has_password says whether one is stored."""
+    item = setting.to_dict()
+    if _is_secret(setting):
+        item["value"] = None
+    return item
+
+
 def _allowed(setting: Setting) -> str:
     if setting.type == "toggle":
         return "on | off"
@@ -1077,7 +1201,7 @@ def _cmd_settings(ctx: _Context) -> None:
             raise _invalid_setting("%r is not a setting name." % key)
     client = ctx.connect()
     settings = client.get_settings(keys or None)
-    ctx.result["settings"] = [s.to_dict() for s in settings]
+    ctx.result["settings"] = [_setting_json(s) for s in settings]
     if keys:
         found = {s.key for s in settings}
         missing = [k for k in keys if k not in found]
@@ -1085,7 +1209,7 @@ def _cmd_settings(ctx: _Context) -> None:
             raise _invalid_setting("The reader has no such setting: %s." % ", ".join(missing))
         order = {key: index for index, key in enumerate(keys)}
         settings = sorted(settings, key=lambda s: order.get(s.key, len(order)))
-        ctx.result["settings"] = [s.to_dict() for s in settings]
+        ctx.result["settings"] = [_setting_json(s) for s in settings]
     _print_settings(ctx, settings, detailed=(action == "list"))
 
 
@@ -1126,9 +1250,9 @@ def _settings_set(ctx: _Context) -> None:
         else:
             changed.append({"key": key, "old": setting.value, "new": new})
     ctx.result["changed"] = changed
-    ctx.result["settings"] = [definitions[key].to_dict() for key, _ in pairs]
+    ctx.result["settings"] = [_setting_json(definitions[key]) for key, _ in pairs]
 
-    def _show(key: str, new: Union[int, str]) -> str:
+    def _new_value(key: str, new: Union[int, str]) -> str:
         setting = definitions[key]
         if _is_secret(setting):
             return "(hidden)"
@@ -1142,13 +1266,13 @@ def _settings_set(ctx: _Context) -> None:
     if dry:
         for key, _raw in pairs:
             ctx.out("would set  %s: %s -> %s" % (key, definitions[key].display_value(),
-                                                 _show(key, values[key])))
+                                                 _new_value(key, values[key])))
         ctx.info("Dry run: nothing was changed.")
         return
 
     applied = client.set_settings(values)
     after = client.get_settings([key for key, _ in pairs])
-    ctx.result["settings"] = [s.to_dict() for s in after]
+    ctx.result["settings"] = [_setting_json(s) for s in after]
     by_key = {s.key: s for s in after}
     wrong: List[str] = []
     for key, _raw in pairs:
@@ -1373,19 +1497,49 @@ def build_parser() -> argparse.ArgumentParser:
 
 # --------------------------------------------------------------------------- main
 
-def _emit_json(ctx: _Context, ok: bool, error: Optional[Dict[str, Any]] = None) -> None:
+def _json_safe(value: Any) -> Any:
+    """A copy that json.dumps can always turn into strict JSON: numbers that
+    are not finite become null, keys become strings."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _emit_json(ctx: _Context, ok: bool, error: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Write the one JSON object of --json mode. Whatever the reader sent,
+    exactly one valid, pure-ASCII object reaches stdout (unpaired surrogates
+    and other odd characters are escaped). Returns an exit code only when the
+    result could not be encoded and an internal_error object was written
+    instead."""
     if not ctx.json:
-        return
-    payload: Dict[str, Any] = {"ok": ok, "command": ctx.command}
-    payload.update(error or {})
+        return None
+    head: Dict[str, Any] = {"ok": ok, "command": ctx.command}
+    head.update(error or {})
+    payload = dict(head)
     for key, value in ctx.result.items():
         payload.setdefault(key, value)
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    override: Optional[int] = None
+    try:
+        text = json.dumps(_json_safe(payload), ensure_ascii=True, allow_nan=False, default=str)
+    except Exception:  # noqa: BLE001 - never leave stdout empty
+        if ok:
+            override = 1
+            head = {"ok": False, "command": ctx.command, "error": "internal_error",
+                    "message": "The result could not be written as JSON.",
+                    "hint": "Re-run with -v and report the traceback.", "exit_code": 1}
+        text = json.dumps(head, ensure_ascii=True, default=str)
+    sys.stdout.write(text + "\n")
     sys.stdout.flush()
+    return override
 
 
 def _fail(ctx: _Context, code: str, message: str, hint: str, exit_code: int) -> int:
     """Report a failure: one JSON object on stdout, or two lines on stderr."""
+    message, hint = _brief(message), _brief(hint)
     ctx.error("error: %s" % message)
     ctx.error("hint: %s" % hint)
     _emit_json(ctx, False, {"error": code, "message": message, "hint": hint,
@@ -1437,20 +1591,29 @@ def _run(arguments: List[str]) -> int:
     ctx = _Context(args)
     try:
         args.func(ctx)
-        _emit_json(ctx, True)
+        failed = _emit_json(ctx, True)
         sys.stdout.flush()
-        return 0
+        return failed or 0
     except XPointError as exc:
         if ctx.verbose:
-            traceback.print_exc(file=sys.stderr)
+            _print_traceback()
         return _fail(ctx, exc.code, str(exc), exc.hint, exc.exit_code)
     except KeyboardInterrupt:
         return _fail(ctx, "interrupted", "Interrupted.",
                      "Interrupted; partial transfers were discarded.", 130)
     except BrokenPipeError:
         raise
+    except (RecursionError, OverflowError) as exc:
+        # Only a reply from the reader can nest this deep or hold such a number.
+        if ctx.verbose:
+            _print_traceback()
+        return _fail(ctx, DeviceError.code,
+                     "The reader sent a reply xpoint could not make sense of (%s)."
+                     % type(exc).__name__,
+                     "Check that the address is really the reader, then try again.",
+                     DeviceError.exit_code)
     except Exception as exc:  # noqa: BLE001 - the contract asks for a catch-all
         if ctx.verbose:
-            traceback.print_exc(file=sys.stderr)
+            _print_traceback()
         return _fail(ctx, "internal_error", "Unexpected error: %s" % (exc or type(exc).__name__),
                      "Re-run with -v and report the traceback.", 1)
