@@ -19,6 +19,7 @@ import re
 import sys
 import time
 import traceback
+import unicodedata
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from . import __version__
@@ -66,11 +67,27 @@ def _human_duration(seconds: int) -> str:
     return "%ds" % secs
 
 
+_BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+    + ["COM%d" % n for n in range(1, 10)] + ["LPT%d" % n for n in range(1, 10)])
+
+
 def _safe_local_name(name: str) -> bool:
-    """True when a name reported by the device is safe to create on this computer."""
-    if not name or name in (".", ".."):
+    """True when a name reported by the device is safe to create on this computer.
+
+    Refused: empty names, names starting with a dot (hidden here), names ending
+    in a dot or a space, names Windows reserves for devices (CON, NUL, COM1 ...,
+    with or without an extension), and names holding a character that is not
+    allowed on the card, a control character, or a character that reverses
+    the direction of the text around it.
+    """
+    if not name or name[0] == "." or name[-1] in ". ":
         return False
-    return not any(ch in FAT_FORBIDDEN_CHARS or ord(ch) < 0x20 for ch in name)
+    if name.split(".", 1)[0].rstrip(" ").upper() in _RESERVED_NAMES:
+        return False
+    return not any(ch in FAT_FORBIDDEN_CHARS or ch in _BIDI_CONTROLS
+                   or unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in name)
 
 
 def _refuse_protected(path: str, action: str) -> None:
@@ -718,13 +735,17 @@ def _collect_remote_files(client: DeviceClient, top: RemoteEntry
     folders: List[List[str]] = []
     unsafe: List[str] = []
     base = "" if top.path == "/" else top.path
-    for dir_path, _subdirs, dir_files in _walk(client, top.path):
+    for dir_path, subdirs, dir_files in _walk(client, top.path):
         rel = dir_path[len(base):].strip("/")
         parts = _local_parts(rel)
         if parts is None:
             unsafe.append(dir_path)
+            subdirs[:] = []
             continue
         folders.append(parts)
+        # Do not even read folders that will not be created here.
+        unsafe.extend(d.path for d in subdirs if not _safe_local_name(d.name))
+        subdirs[:] = [d for d in subdirs if _safe_local_name(d.name)]
         for entry in dir_files:
             if not _safe_local_name(entry.name):
                 unsafe.append(entry.path)
