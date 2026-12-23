@@ -268,12 +268,23 @@ class _Context:
         self.client: Optional[DeviceClient] = None
         self.target: Optional[_config.Target] = None
         self.status: Optional[DeviceStatus] = None
+        self.stdout_closed = False
 
     # -- output
     def out(self, line: str = "") -> None:
         """A result line for people (stdout). Silent in --json mode."""
-        if not self.json:
+        if self.json or self.stdout_closed:
+            return
+        try:
             _print(line, sys.stdout)
+        except BrokenPipeError:
+            # Whoever read our output has gone (for example `| head -1`). A
+            # command that only reads may stop; one that changes things must
+            # finish its work and exit with its real code.
+            if self.command not in _CHANGING_COMMANDS:
+                raise
+            self.stdout_closed = True
+            _silence_stdout()
 
     def info(self, line: str) -> None:
         """An informational line (stderr). Silent with --quiet or --json."""
@@ -1542,9 +1553,15 @@ def _fail(ctx: _Context, code: str, message: str, hint: str, exit_code: int) -> 
     message, hint = _brief(message), _brief(hint)
     ctx.error("error: %s" % message)
     ctx.error("hint: %s" % hint)
-    _emit_json(ctx, False, {"error": code, "message": message, "hint": hint,
-                            "exit_code": exit_code})
+    try:
+        _emit_json(ctx, False, {"error": code, "message": message, "hint": hint,
+                                "exit_code": exit_code})
+    except BrokenPipeError:
+        _silence_stdout()       # nobody is reading; the exit code still says it failed
     return exit_code
+
+
+_CHANGING_COMMANDS = frozenset(["send", "pull", "rm", "mv", "mkdir", "settings"])
 
 
 def _silence_stdout() -> None:
