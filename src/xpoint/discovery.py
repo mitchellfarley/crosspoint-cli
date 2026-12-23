@@ -34,6 +34,7 @@ MDNS_NAME = "crosspoint.local"
 HOTSPOT_IP = "192.168.4.1"
 
 _HELLO = b"hello"
+_MAX_CANDIDATES = 8     # most UDP responders that are kept and probed
 _REPLY_RE = re.compile(r"^crosspoint \(on (.*)\);(\d+)$")
 
 
@@ -99,8 +100,9 @@ def udp_discover(
 
     ``addresses`` defaults to ``255.255.255.255`` plus the /24 broadcast
     address of the default-route interface. The device IP is the reply's
-    source address; results are de-duplicated by IP. Never raises for network
-    errors; returns ``[]``.
+    source address; results are de-duplicated by IP and at most eight
+    responders are kept, so a flood of fake replies cannot make discovery run
+    long. Never raises for network errors; returns ``[]``.
     """
     if addresses is None:
         targets = ["255.255.255.255"]
@@ -157,7 +159,7 @@ def udp_discover(
             if parsed is None:
                 continue
             host = sender[0]
-            if host not in found:
+            if host not in found and len(found) < _MAX_CANDIDATES:
                 found[host] = DiscoveredDevice(host=host, hostname=parsed[0], source="udp", status=None)
     finally:
         sock.close()
@@ -192,7 +194,11 @@ def resolve_mdns(name: str = MDNS_NAME, timeout: float = 2.0) -> Optional[str]:
 
 
 def probe(host: str, *, port: int = 80, timeout: float = 2.0) -> Optional[DeviceStatus]:
-    """Status of the CrossPoint reader at ``host``, or None if there is none."""
+    """Status of the CrossPoint reader at ``host``, or None if there is none.
+
+    The reply is size-capped and the whole probe ends within three times
+    ``timeout``, whatever the other side sends.
+    """
     try:
         return DeviceClient(host, port=port, timeout=timeout, retries=0).status()
     except XPointError:
