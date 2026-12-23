@@ -940,3 +940,29 @@ finished on the device; one transfer at a time; plain HTTP with no password
 No dedicated command-line client for the CrossPoint web server was found
 (two web searches, 2026-12-23). Before publishing, check that the names
 `crosspoint-cli` (PyPI/GitHub) and `xpoint` (command) are still free.
+
+## 15. Accepted amendments (2026-12-23)
+
+Additive refinements proposed by core and accepted by the architect. Where
+they differ from the text above, this section wins.
+
+1. `discovery.discover()` takes an extra keyword `http_port: int = 80`, the
+   port `probe()` checks. With `verify=False` the `192.168.4.1` hotspot guess
+   is not returned.
+2. Error mapping: HTTP 409 whose body contains `does not exist` →
+   `NotFoundError`. Upload 400 `Cannot write protected items` and WebSocket
+   `ERROR:Cannot write protected items` → `ProtectedPathError`.
+3. `DeviceClient.request()` never retries; the GET retries live in
+   `status()`, `list_dir()` and `get_settings()`. A cut-short or unparseable
+   HTTP reply raises `TransferError` from `request()`; `status()` converts
+   that to `NotCrossPointError`.
+4. `is_protected_name()` compares `SYSTEM_NAMES` case-insensitively.
+   `board_for_device()` also accepts a value that is already in `BOARDS`.
+5. `ws_upload` raises `UsageError` for sizes of 2 GiB or more. Upload
+   verification is skipped for dot-named files (the device hides them from
+   listings). `set_settings({})` returns 0 and `get_settings([])` returns `[]`
+   without a request. `dav_move(src, src)` is a no-op; moving a folder into
+   itself is `UsageError`.
+6. `firmware.download_asset` creates `dest_dir` if missing and replaces a
+   same-named local file only after size and SHA-256 verification.
+   `verify_image` also rejects an image carrying tags for more than one board.
