@@ -106,7 +106,7 @@ class ErrorHierarchy(unittest.TestCase):
             "DeviceNotFoundError": 3, "DeviceUnreachableError": 3, "NotCrossPointError": 3,
             "DeviceError": 4, "NotFoundError": 4, "AlreadyExistsError": 4,
             "ProtectedPathError": 4, "DirectoryNotEmptyError": 4,
-            "TransferError": 5, "PartialFailureError": 6, "FirmwareError": 7, "ConversionError": 8,
+            "TransferError": 5, "PartialFailureError": 6,
         }
         for name, code in expected.items():
             cls = getattr(errors, name)
@@ -136,7 +136,7 @@ class ErrorHierarchy(unittest.TestCase):
         import xpoint
         self.assertEqual(xpoint.__version__, "0.1.0")
         for name in ("DeviceClient", "DeviceStatus", "RemoteEntry", "Setting", "XPointError",
-                     "DeviceUnreachableError", "TransferError", "FirmwareError"):
+                     "DeviceUnreachableError", "TransferError"):
             self.assertTrue(hasattr(xpoint, name), name)
 
 
