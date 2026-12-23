@@ -1084,6 +1084,15 @@ def _is_secret(setting: Setting) -> bool:
     return setting.has_password is not None
 
 
+def _setting_json(setting: Setting) -> Dict[str, Any]:
+    """One setting for --json. The value of a secret setting is never included,
+    whatever the reader sent; has_password says whether one is stored."""
+    item = setting.to_dict()
+    if _is_secret(setting):
+        item["value"] = None
+    return item
+
+
 def _allowed(setting: Setting) -> str:
     if setting.type == "toggle":
         return "on | off"
@@ -1164,7 +1173,7 @@ def _cmd_settings(ctx: _Context) -> None:
             raise _invalid_setting("%r is not a setting name." % key)
     client = ctx.connect()
     settings = client.get_settings(keys or None)
-    ctx.result["settings"] = [s.to_dict() for s in settings]
+    ctx.result["settings"] = [_setting_json(s) for s in settings]
     if keys:
         found = {s.key for s in settings}
         missing = [k for k in keys if k not in found]
@@ -1172,7 +1181,7 @@ def _cmd_settings(ctx: _Context) -> None:
             raise _invalid_setting("The reader has no such setting: %s." % ", ".join(missing))
         order = {key: index for index, key in enumerate(keys)}
         settings = sorted(settings, key=lambda s: order.get(s.key, len(order)))
-        ctx.result["settings"] = [s.to_dict() for s in settings]
+        ctx.result["settings"] = [_setting_json(s) for s in settings]
     _print_settings(ctx, settings, detailed=(action == "list"))
 
 
@@ -1213,9 +1222,9 @@ def _settings_set(ctx: _Context) -> None:
         else:
             changed.append({"key": key, "old": setting.value, "new": new})
     ctx.result["changed"] = changed
-    ctx.result["settings"] = [definitions[key].to_dict() for key, _ in pairs]
+    ctx.result["settings"] = [_setting_json(definitions[key]) for key, _ in pairs]
 
-    def _show(key: str, new: Union[int, str]) -> str:
+    def _new_value(key: str, new: Union[int, str]) -> str:
         setting = definitions[key]
         if _is_secret(setting):
             return "(hidden)"
@@ -1229,13 +1238,13 @@ def _settings_set(ctx: _Context) -> None:
     if dry:
         for key, _raw in pairs:
             ctx.out("would set  %s: %s -> %s" % (key, definitions[key].display_value(),
-                                                 _show(key, values[key])))
+                                                 _new_value(key, values[key])))
         ctx.info("Dry run: nothing was changed.")
         return
 
     applied = client.set_settings(values)
     after = client.get_settings([key for key, _ in pairs])
-    ctx.result["settings"] = [s.to_dict() for s in after]
+    ctx.result["settings"] = [_setting_json(s) for s in after]
     by_key = {s.key: s for s in after}
     wrong: List[str] = []
     for key, _raw in pairs:
