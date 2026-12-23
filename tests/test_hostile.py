@@ -154,6 +154,45 @@ class UnboundedReplies(HostileCase):
             self.client().status()
         self.assertNotEqual(ctx.exception.code, "internal_error")
 
+    def test_reply_that_trickles_in_forever(self):
+        """One byte now and then keeps every single read alive; the whole request still has a limit."""
+        def drip():
+            yield b'{"version":"2.1.0","x":"'
+            while True:
+                yield b"A"
+
+        self.dev.raw_reply_next("GET", "/api/status", OK_JSON, drip, delay=0.05, seconds=8, times=3)
+        started = time.monotonic()
+        with self.assertRaises(errors.XPointError) as ctx:
+            self.client(timeout=0.3, retries=0).status()
+        self.assertLess(time.monotonic() - started, 4.0, "no overall time limit on a small request")
+        self.assertIn(ctx.exception.code, ("device_unreachable", "not_crosspoint", "device_error"))
+
+    def test_download_that_trickles_in_forever(self):
+        self.dev.add_file("/notes", b"12345")
+        target = self.tmp / "notes"
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10485760\r\n"
+                b"Connection: close\r\n\r\n")
+
+        def drip():
+            while True:
+                yield b"A"
+
+        self.dev.raw_reply_next("GET", "/download", head, drip, delay=0.05, seconds=10, times=3)
+        started = time.monotonic()
+        with self.assertRaises(errors.TransferError):
+            self.client(transfer_timeout=0.5, retries=0).download("/notes", target)
+        self.assertLess(time.monotonic() - started, 6.0, "a download slower than a trickle must be given up")
+        self.assertEqual(self.local_files(self.tmp), [])
+
+    def test_absurd_content_length_on_a_small_reply(self):
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + b"9" * 5000
+                + b"\r\nConnection: close\r\n\r\n")
+        self.dev.raw_reply_next("GET", "/api/files", head, lambda: iter([b"[]"]), times=10)
+        with self.assertRaises(errors.XPointError) as ctx:
+            self.client().list_dir("/")
+        self.assertNotEqual(ctx.exception.code, "internal_error")
+
     def test_cli_reports_an_endless_status_reply_as_one_json_error(self):
         self.dev.raw_reply_next("GET", "/api/status", OK_JSON, endless(b'{"version":"2.1.0","x":"'), times=10)
         result, doc = self.j("info")
@@ -638,7 +677,8 @@ class LeakedSecret(HostileCase):
         for argv in runs:
             for extra in ([], ["--json"], ["-v"], ["--json", "-v"]):
                 result = self.cli(*(extra + argv))
-                self.assertEqual(result.code, 0, (extra, argv, result))
+                # 4 is fine for `set`: this reader keeps answering with the same list
+                self.assertIn(result.code, (0, 4), (extra, argv, result))
                 self.assertNotIn(self.SECRET, result.out, (extra, argv))
                 self.assertNotIn(self.SECRET, result.err, (extra, argv))
 

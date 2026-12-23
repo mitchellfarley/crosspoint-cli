@@ -285,6 +285,12 @@ class _Handler(BaseHTTPRequestHandler):
               headers: Optional[Dict[str, str]] = None, head_only: bool = False,
               length: Optional[int] = None) -> None:
         data = body.encode("utf-8") if isinstance(body, str) else body
+        delay = getattr(self, "_reply_delay", 0.0)
+        if delay:
+            # The work is done; only the answer is late (delay_reply_next).
+            self._reply_delay = 0.0
+            self._done()
+            self.device._stop.wait(delay)
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data) if length is None else length))
@@ -392,6 +398,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _route(self) -> None:
         dev = self.device
         method = self.command
+        self._reply_delay = dev._take_delay(method, self.path)
         raw = dev._take_raw(method, self.path)
         if raw is not None:
             self._read_body()
@@ -688,8 +695,11 @@ class _Handler(BaseHTTPRequestHandler):
         if new_name == real.name:
             self._send(200, "Name unchanged")
             return
-        target_real, target_exists = dev._locate(target)
-        if target_exists and target_real != real:
+        # The firmware compares the names exactly and then asks the card, which
+        # ignores letter case: a rename that only changes case finds the file
+        # itself and is refused (issue #26).
+        _target_real, target_exists = dev._locate(target)
+        if target_exists:
             self._send(409, "Target already exists")
             return
         try:
@@ -1064,7 +1074,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(204, "")
             return
         replaced = False
-        if dest_exists and dest_real != real:
+        if dest_exists:
+            # Also when the destination is the source under another letter case:
+            # the firmware only recognises an exactly equal path (issue #26), so
+            # with Overwrite T it removes the "destination", which is the source.
             overwrite = self.headers.get("Overwrite", "T").strip().upper() != "F"
             if not overwrite:
                 self._send(412, "Destination exists and Overwrite is F")
@@ -1174,6 +1187,7 @@ class MockDevice:
         self._in_flight = 0
         self._faults: List[Dict[str, Any]] = []
         self._raw: List[Dict[str, Any]] = []
+        self._delays: List[Dict[str, Any]] = []
         self._truncate_after: Optional[int] = None
         self._drop_upload_after: Optional[int] = None
         self._disk_full = False
@@ -1260,6 +1274,17 @@ class MockDevice:
         with self._state_lock:
             del self._faults[:]
             del self._raw[:]
+            del self._delays[:]
+
+    def delay_reply_next(self, method: str, path_prefix: str, seconds: float, *, times: int = 1) -> None:
+        """Do what the next matching request(s) ask, but answer ``seconds`` late.
+
+        Like a reader busy with its SD card: the change is made, the reply
+        takes its time. stop() cuts the wait short.
+        """
+        with self._state_lock:
+            self._delays.append({"method": method.upper(), "prefix": path_prefix,
+                                 "times": times, "seconds": seconds})
 
     def raw_reply_next(self, method: str, path_prefix: str, head: bytes, body: Any = (), *,
                        times: int = 1, delay: float = 0.0, limit: int = 64 * 1024 * 1024,
@@ -1338,6 +1363,16 @@ class MockDevice:
     def _leave_request(self) -> None:
         with self._state_lock:
             self._in_flight -= 1
+
+    def _take_delay(self, method: str, raw_path: str) -> float:
+        with self._state_lock:
+            for entry in self._delays:
+                if entry["method"] == method and raw_path.startswith(entry["prefix"]):
+                    entry["times"] -= 1
+                    if entry["times"] <= 0:
+                        self._delays.remove(entry)
+                    return float(entry["seconds"])
+        return 0.0
 
     def _take_raw(self, method: str, raw_path: str) -> Optional[Tuple[Any, ...]]:
         with self._state_lock:
