@@ -231,14 +231,17 @@ xpoint send --json --to /Books --skip-existing ~/Books/*
 `xpoint ls -R --json /Books`, compare names (ignoring case) and sizes with
 the local folder, then `send` new files, `send --overwrite` files whose size
 differs, and, only if the user asked for it, `rm --yes` what is no longer
-local. Sizes are the only thing to compare: the reader reports no dates and
-no checksums.
+local. Before deleting anything, check that the local folder exists and is
+not empty: a mistyped path would otherwise empty the folder on the reader.
+Sizes are the only thing to compare: the reader reports no dates and no
+checksums.
 
 **Back up the SD card.**
 
 ```sh
+set -eu
 B="crosspoint-backup-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$B"
+mkdir "$B"
 xpoint pull --json --to "$B/sdcard" /
 xpoint info --json > "$B/info.json"
 xpoint settings list --json > "$B/settings.json"

@@ -54,7 +54,9 @@ reply is JSON with a firmware version in it. When you give an address with
 | `mv` | `POST /rename` or `POST /move` for files; WebDAV `MOVE` with `Overwrite: F` for folders, or when both folder and name change |
 | `settings` | `GET /api/settings`, `POST /api/settings` |
 
-`xpoint` contacts nothing except the reader.
+`xpoint` contacts no internet service. With an address given it talks only
+to that address; the search described above is the one time it sends
+anything else, and that stays on the local network.
 
 ## Things the client has to work around
 

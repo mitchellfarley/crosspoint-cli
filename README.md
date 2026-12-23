@@ -197,8 +197,13 @@ Limits that come from the firmware, not from this tool:
 - Nothing on the reader is deleted without `rm --yes`. Nothing is
   overwritten, on the reader or the computer, without `--overwrite`.
   Deleted files are gone; the reader has no recycle bin.
-- `xpoint` contacts only the reader. It sends no telemetry and stores no
-  credentials.
+- With an address given, `xpoint` contacts only that address. Without one
+  it searches the local network (a UDP broadcast, a lookup of
+  `crosspoint.local`, and a request to whatever answers); pass `--host` to
+  avoid the search. It contacts no internet service, sends no telemetry and
+  stores no credentials.
+- `pull` writes the file names the reader reports. Download into a new,
+  empty folder (`--to`), not into your home or a project folder.
 - **The reader's web server has no password and no encryption.** That is how
   the firmware's File Transfer feature works. While that screen is open,
   anyone on the same network can read, change and delete the reader's files,
