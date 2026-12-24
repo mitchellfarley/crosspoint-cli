@@ -254,14 +254,34 @@ class _FakeTerminal(io.StringIO):
         return True
 
 
+class _ClosedPipe(io.StringIO):
+    """Standard output whose reader goes away, like `xpoint ... | head -1`."""
+
+    def __init__(self, lines_before_closing: int) -> None:
+        super().__init__()
+        self._left = lines_before_closing
+
+    def write(self, text: str) -> int:
+        if self._left <= 0:
+            raise BrokenPipeError(32, "Broken pipe")
+        self._left -= text.count("\n")
+        return super().write(text)
+
+    def flush(self) -> None:
+        if self._left <= 0:
+            raise BrokenPipeError(32, "Broken pipe")
+
+
 def run_cli(argv: Sequence[str], *, tty: bool = False, out_tty: bool = False, err_tty: bool = False,
-            env: Optional[Dict[str, str]] = None, cwd: Optional[os.PathLike] = None) -> CliResult:
+            env: Optional[Dict[str, str]] = None, cwd: Optional[os.PathLike] = None,
+            close_stdout_after: Optional[int] = None) -> CliResult:
     """Run xpoint.cli.main(argv) and capture exit code, stdout and stderr.
 
     ``tty``, ``out_tty`` and ``err_tty`` make stdin, stdout and stderr claim
     to be terminals. Whatever they claim, a run that reads standard input or
     calls input() or getpass() fails the test: no command may ever wait for
-    an answer (architecture section 16.3).
+    an answer (architecture section 16.3). ``close_stdout_after=N`` makes
+    stdout raise BrokenPipeError once N lines have been written.
 
     The environment is scrubbed of XPOINT_* and pointed at a config file that
     does not exist, so the developer's own settings never leak into a test.
@@ -271,7 +291,9 @@ def run_cli(argv: Sequence[str], *, tty: bool = False, out_tty: bool = False, er
     clean = {k: v for k, v in os.environ.items() if not k.startswith("XPOINT_")}
     clean["XPOINT_CONFIG"] = os.path.join(tempfile.gettempdir(), "xpoint-tests-no-such-config.ini")
     clean.update(env or {})
-    out = _FakeTerminal() if out_tty else io.StringIO()
+    out: io.StringIO = _FakeTerminal() if out_tty else io.StringIO()
+    if close_stdout_after is not None:
+        out = _ClosedPipe(close_stdout_after)
     err = _FakeTerminal() if err_tty else io.StringIO()
     fake_stdin = _ForbiddenStdin(tty)
 

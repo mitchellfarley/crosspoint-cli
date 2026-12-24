@@ -23,6 +23,7 @@ import socket
 import struct
 import tempfile
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -284,6 +285,12 @@ class _Handler(BaseHTTPRequestHandler):
               headers: Optional[Dict[str, str]] = None, head_only: bool = False,
               length: Optional[int] = None) -> None:
         data = body.encode("utf-8") if isinstance(body, str) else body
+        delay = getattr(self, "_reply_delay", 0.0)
+        if delay:
+            # The work is done; only the answer is late (delay_reply_next).
+            self._reply_delay = 0.0
+            self._done()
+            self.device._stop.wait(delay)
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data) if length is None else length))
@@ -298,6 +305,30 @@ class _Handler(BaseHTTPRequestHandler):
         if not head_only and self.command != "HEAD":
             self.wfile.write(data)
         self.wfile.flush()
+
+    def _send_raw(self, head: bytes, body: Any, delay: float, limit: int, seconds: float) -> None:
+        """A reply no real reader would send (see MockDevice.raw_reply_next)."""
+        dev = self.device
+        self._done()
+        self.connection.settimeout(seconds)
+        deadline = time.monotonic() + seconds
+        chunks = body() if callable(body) else body
+        try:
+            self.wfile.write(head)
+            self.wfile.flush()
+            dev.raw_bytes_sent += len(head)
+            for chunk in chunks:
+                if dev._stop.is_set() or dev.raw_bytes_sent >= limit or time.monotonic() >= deadline:
+                    break
+                if delay:
+                    dev._stop.wait(delay)
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                dev.raw_bytes_sent += len(chunk)
+            else:
+                dev.raw_replies_completed += 1
+        except OSError:
+            dev.raw_hangups += 1
 
     def _send_chunked(self, status: int, data: bytes, ctype: str) -> None:
         self.send_response(status)
@@ -367,6 +398,12 @@ class _Handler(BaseHTTPRequestHandler):
     def _route(self) -> None:
         dev = self.device
         method = self.command
+        self._reply_delay = dev._take_delay(method, self.path)
+        raw = dev._take_raw(method, self.path)
+        if raw is not None:
+            self._read_body()
+            self._send_raw(*raw)
+            return
         fault = dev._take_fault(method, self.path)
         if fault is not None:
             status, body = fault
@@ -658,8 +695,11 @@ class _Handler(BaseHTTPRequestHandler):
         if new_name == real.name:
             self._send(200, "Name unchanged")
             return
-        target_real, target_exists = dev._locate(target)
-        if target_exists and target_real != real:
+        # The firmware compares the names exactly and then asks the card, which
+        # ignores letter case: a rename that only changes case finds the file
+        # itself and is refused (issue #26).
+        _target_real, target_exists = dev._locate(target)
+        if target_exists:
             self._send(409, "Target already exists")
             return
         try:
@@ -1034,7 +1074,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(204, "")
             return
         replaced = False
-        if dest_exists and dest_real != real:
+        if dest_exists:
+            # Also when the destination is the source under another letter case:
+            # the firmware only recognises an exactly equal path (issue #26), so
+            # with Overwrite T it removes the "destination", which is the source.
             overwrite = self.headers.get("Overwrite", "T").strip().upper() != "F"
             if not overwrite:
                 self._send(412, "Destination exists and Overwrite is F")
@@ -1132,12 +1175,19 @@ class MockDevice:
         #: things a real device (Arduino WebServer) would
         #: choke on, noticed while serving; a well-behaved client leaves it empty
         self.protocol_violations: List[str] = []
+        #: bookkeeping for raw_reply_next(): bytes written, replies sent to the
+        #: end, and replies the client stopped reading (it closed the socket)
+        self.raw_bytes_sent = 0
+        self.raw_replies_completed = 0
+        self.raw_hangups = 0
 
         # Internal state.
         self._http_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._in_flight = 0
         self._faults: List[Dict[str, Any]] = []
+        self._raw: List[Dict[str, Any]] = []
+        self._delays: List[Dict[str, Any]] = []
         self._truncate_after: Optional[int] = None
         self._drop_upload_after: Optional[int] = None
         self._disk_full = False
@@ -1220,9 +1270,38 @@ class MockDevice:
                                  "status": status, "body": body, "times": times})
 
     def clear_faults(self) -> None:
-        """Forget every fault from fail_next() that has not been used up."""
+        """Forget every fault from fail_next() and raw_reply_next() not used up."""
         with self._state_lock:
             del self._faults[:]
+            del self._raw[:]
+            del self._delays[:]
+
+    def delay_reply_next(self, method: str, path_prefix: str, seconds: float, *, times: int = 1) -> None:
+        """Do what the next matching request(s) ask, but answer ``seconds`` late.
+
+        Like a reader busy with its SD card: the change is made, the reply
+        takes its time. stop() cuts the wait short.
+        """
+        with self._state_lock:
+            self._delays.append({"method": method.upper(), "prefix": path_prefix,
+                                 "times": times, "seconds": seconds})
+
+    def raw_reply_next(self, method: str, path_prefix: str, head: bytes, body: Any = (), *,
+                       times: int = 1, delay: float = 0.0, limit: int = 64 * 1024 * 1024,
+                       seconds: float = 20.0) -> None:
+        """Answer the next matching request(s) the way a hostile responder would.
+
+        ``head`` is written as is (status line and headers, ending in a blank
+        line). ``body`` is an iterable of byte chunks, or a function returning
+        one (needed with ``times`` > 1); it may never end. ``delay`` seconds
+        pass before each chunk. For the safety of the test run the mock stops
+        on its own after ``limit`` bytes or ``seconds`` seconds. Afterwards
+        ``raw_bytes_sent``, ``raw_replies_completed`` and ``raw_hangups`` say
+        how much of it the client was willing to take.
+        """
+        with self._state_lock:
+            self._raw.append({"method": method.upper(), "prefix": path_prefix, "times": times,
+                              "reply": (head, body, delay, limit, seconds)})
 
     def truncate_next_download(self, after_bytes: int) -> None:
         with self._state_lock:
@@ -1284,6 +1363,26 @@ class MockDevice:
     def _leave_request(self) -> None:
         with self._state_lock:
             self._in_flight -= 1
+
+    def _take_delay(self, method: str, raw_path: str) -> float:
+        with self._state_lock:
+            for entry in self._delays:
+                if entry["method"] == method and raw_path.startswith(entry["prefix"]):
+                    entry["times"] -= 1
+                    if entry["times"] <= 0:
+                        self._delays.remove(entry)
+                    return float(entry["seconds"])
+        return 0.0
+
+    def _take_raw(self, method: str, raw_path: str) -> Optional[Tuple[Any, ...]]:
+        with self._state_lock:
+            for entry in self._raw:
+                if entry["method"] == method and raw_path.startswith(entry["prefix"]):
+                    entry["times"] -= 1
+                    if entry["times"] <= 0:
+                        self._raw.remove(entry)
+                    return entry["reply"]
+        return None
 
     def _take_fault(self, method: str, raw_path: str) -> Optional[Tuple[int, str]]:
         with self._state_lock:
@@ -1373,8 +1472,6 @@ class MockDevice:
 
 
 if __name__ == "__main__":  # manual poking: python tests/mock_device.py
-    import time
-
     with MockDevice() as mock:
         mock.add_file("/Books/Example.epub", b"not really an epub")
         print("HTTP  http://%s:%d/api/status" % (mock.host, mock.port))
