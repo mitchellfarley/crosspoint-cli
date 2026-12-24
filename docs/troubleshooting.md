@@ -117,6 +117,22 @@ several seconds while it writes or lists a large folder.
 - Downloads cannot resume. An interrupted download starts again from the
   beginning.
 
+## "The outcome is unknown"
+
+Error code `outcome_unknown`, exit code 5. `xpoint` sent a request that
+changes something (a delete, move, new folder or setting) and the connection
+dropped before the reader replied, so the change may or may not have
+happened. `xpoint` does not repeat it for you. Look first, with `xpoint ls`
+or `xpoint settings get`, and run the command again only if it did not take
+effect.
+
+## Limits built into `xpoint`
+
+To stay safe against a device that misbehaves, a single download is capped
+at 4 GiB (the largest file the SD card can hold anyway), and recursive
+listings stop at 32 folder levels or 100,000 entries (error code
+`device_error`). A real card should never reach these.
+
 ## A transfer stopped with "connection lost"
 
 Exit code 5. Pressing Back on the reader during an upload cancels it, and the
