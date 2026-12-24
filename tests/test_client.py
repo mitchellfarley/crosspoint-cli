@@ -25,6 +25,11 @@ class Construction(unittest.TestCase):
         self.assertEqual(DeviceClient("192.0.2.1", port=8080).port, 8080)
         self.assertEqual(DeviceClient("192.0.2.1").host, "192.0.2.1")
 
+    def test_unused_helpers_are_gone(self):
+        """Architecture section 17: methods only the tests used were removed."""
+        for name in ("exists", "upload_bytes"):
+            self.assertFalse(hasattr(DeviceClient, name), name)
+
     def test_there_is_no_websocket_upload_path(self):
         """Architecture section 16.8: HTTP POST /upload is the only way in."""
         import importlib
@@ -33,8 +38,7 @@ class Construction(unittest.TestCase):
         self.assertFalse(hasattr(client_mod, "DEFAULT_WS_PORT"))
         with self.assertRaises(TypeError):
             DeviceClient("192.0.2.1", ws_port=81)
-        for method in (DeviceClient.upload_file, DeviceClient.upload_bytes):
-            self.assertNotIn("via", inspect.signature(method).parameters, method.__name__)
+        self.assertNotIn("via", inspect.signature(DeviceClient.upload_file).parameters)
         with self.assertRaises(ImportError):
             importlib.import_module("xpoint.ws")
         self.assertFalse(hasattr(errors, "WebSocketError"))
@@ -194,13 +198,6 @@ class Listing(support.MockCase):
         self.assertIsNotNone(entry)
         self.assertEqual(entry.name, "zeta.epub")
         self.assertEqual(entry.size, 10)
-
-    def test_exists(self):
-        c = self.client()
-        self.assertTrue(c.exists("/Books"))
-        self.assertTrue(c.exists("/Books/Alpha.txt"))
-        self.assertTrue(c.exists("/"))
-        self.assertFalse(c.exists("/Books/nope"))
 
     def test_walk(self):
         self.dev.add_file("/Books/Zoo/deep/leaf.txt", b"l")
@@ -460,19 +457,6 @@ class Upload(support.MockCase):
         self.dev.fail_next("POST", "/upload", 200, "File uploaded successfully: local book.epub")
         entry = self.client().upload_file(self.local, "/Books", verify=False)
         self.assertEqual((entry.path, entry.size), ("/Books/local book.epub", 50000))
-
-    def test_upload_bytes(self):
-        c = self.client()
-        entry = c.upload_bytes(b"hello bytes", "/Books", "note.txt")
-        self.assertEqual((entry.path, entry.size), ("/Books/note.txt", 11))
-        self.assertEqual(self.dev.read_file("/Books/note.txt"), b"hello bytes")
-        with self.assertRaises(errors.AlreadyExistsError):
-            c.upload_bytes(b"again", "/Books", "note.txt")
-        c.upload_bytes(b"again", "/Books", "note.txt", overwrite=True)
-        self.assertEqual(self.dev.read_file("/Books/note.txt"), b"again")
-        with self.assertRaises(errors.NotFoundError):
-            c.upload_bytes(b"x", "/Nope", "a.txt")
-
 
 class Mkdir(support.MockCase):
     def test_create(self):
