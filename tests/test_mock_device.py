@@ -246,6 +246,16 @@ class Changes(RawCase):
         self.assertEqual(self.dev.read_file("/Books/c.txt"), b"A")
         self.assertFalse(self.dev.exists("/Books/a.txt"))
 
+    def test_rename_that_only_changes_letter_case_is_refused(self):
+        """Issue #26: the firmware asks the card, which finds the file itself."""
+        self.dev.add_file("/Books/a.txt", b"A")
+        f = self.form
+        self.assertEqual(f("/rename", path="/Books/a.txt", name="A.txt")[::2], (409, b"Target already exists"))
+        self.assertEqual(f("/rename", path="/Books/a.txt", name="A.TXT")[::2], (409, b"Target already exists"))
+        self.assertEqual(f("/rename", path="/BOOKS/A.TXT", name="a.txt")[::2], (200, b"Name unchanged"))
+        self.assertEqual([p.name for p in (self.dev.root / "Books").iterdir()], ["a.txt"])
+        self.assertEqual(self.dev.read_file("/Books/a.txt"), b"A")
+
     def test_move(self):
         self.dev.add_file("/Books/a.txt", b"A")
         self.dev.add_file("/Other/a.txt", b"other")
@@ -357,6 +367,22 @@ class WebDav(RawCase):
         self.assertEqual(self.raw("DELETE", "/Books/Sub")[0], 204)
         self.assertEqual(self.raw("DELETE", "/Books/Sub")[0], 404)
         self.assertEqual(self.raw("DELETE", "/")[::2], (403, b"Cannot delete root"))
+
+    def test_move_that_only_changes_letter_case(self):
+        """Issue #26: only an exactly equal path counts as "the same item"."""
+        self.dev.add_file("/Books/a.txt", b"A")
+        self.dev.add_file("/Dir/inner.txt", b"I")
+        same = self.raw("MOVE", "/Books/a.txt", headers={"Destination": "/Books/a.txt", "Overwrite": "F"})
+        self.assertEqual(same[0], 204)
+        for src, dst in (("/Books/a.txt", "/Books/A.txt"), ("/Dir", "/DIR")):
+            refused = self.raw("MOVE", src, headers={"Destination": dst, "Overwrite": "F"})
+            self.assertEqual(refused[::2], (412, b"Destination exists and Overwrite is F"), src)
+        self.assertEqual(self.dev.tree(), ["/Books/", "/Books/a.txt", "/Dir/", "/Dir/inner.txt"])
+        # With the default Overwrite: T the firmware removes the "destination"
+        # first, and that is the source itself. xpoint never sends this.
+        lost = self.raw("MOVE", "/Books/a.txt", headers={"Destination": "/Books/A.txt"})
+        self.assertEqual(lost[0], 500)
+        self.assertFalse(self.dev.exists("/Books/a.txt"))
 
     def test_move_and_copy(self):
         self.dev.add_file("/Books/a.txt", b"A")

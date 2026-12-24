@@ -23,6 +23,7 @@ __all__ = [
     "ProtectedPathError",
     "DirectoryNotEmptyError",
     "TransferError",
+    "OutcomeUnknownError",
     "PartialFailureError",
 ]
 
@@ -170,6 +171,14 @@ class TransferError(XPointError):
     hint = "Retry; keep the reader awake and close to the access point."
 
     exit_code = 5
+
+
+class OutcomeUnknownError(TransferError):
+    """A request that changes something was sent, but the reader's answer
+    never arrived: the change may or may not have been made."""
+
+    code = "outcome_unknown"
+    hint = "Check the result with xpoint ls (or settings get) before repeating the command."
 
 
 class PartialFailureError(XPointError):

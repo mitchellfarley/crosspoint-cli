@@ -27,7 +27,7 @@ ERROR_CODES = {
     "device_not_found": 3, "multiple_devices": 3, "device_unreachable": 3, "not_crosspoint": 3,
     "not_found": 4, "already_exists": 4, "protected_path": 4, "directory_not_empty": 4,
     "setting_not_applied": 4, "device_error": 4,
-    "transfer_failed": 5, "partial_failure": 6, "internal_error": 1, "interrupted": 130,
+    "transfer_failed": 5, "outcome_unknown": 5, "partial_failure": 6, "internal_error": 1, "interrupted": 130,
 }
 
 COMMANDS = ("find", "info", "ls", "send", "pull", "rm", "mv", "mkdir", "settings")
@@ -1116,6 +1116,8 @@ class AgentFirst(CliCase):
         self.assertIn("SD card not ready", doc["message"], "the reader's own words are passed on")
         self.dev.clear_faults()
         check("transfer_failed", ["send", str(self.local)], lambda: self.dev.drop_next_upload(100))
+        self.dev.add_file("/lost.txt", b"x")
+        check("outcome_unknown", ["rm", "-y", "/lost.txt"], lambda: self.dev.fail_next("POST", "/delete", 0))
         check("partial_failure", ["rm", "-y", "/note.txt", "/nope.txt"])
         with mock.patch.object(DeviceClient, "status", side_effect=RuntimeError("kaboom")):
             check("internal_error", ["info"])
