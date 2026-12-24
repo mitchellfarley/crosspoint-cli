@@ -20,7 +20,7 @@ import sys
 import time
 import traceback
 import unicodedata
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from . import __version__
 from . import config as _config
@@ -30,7 +30,7 @@ from .client import (FAT_FORBIDDEN_CHARS, MIN_TESTED_VERSION, DeviceClient,
                      normalize_remote_path, split_remote, validate_name)
 from .errors import (AlreadyExistsError, DeviceError, DeviceNotFoundError,
                      DeviceUnreachableError, DirectoryNotEmptyError, InvalidPathError, LocalPathError,
-                     NotFoundError, PartialFailureError, ProtectedPathError, UsageError,
+                     NotFoundError, OutcomeUnknownError, PartialFailureError, ProtectedPathError, UsageError,
                      XPointError)
 
 _HIDDEN_HINT = ("It probably contains hidden files: the reader hides names starting with '.' "
@@ -148,32 +148,15 @@ def _print_traceback() -> None:
         _print(line, sys.stderr)
 
 
-# Limits for walking the reader's folders. A real FAT card cannot hold paths
-# this deep or this long; a listing that claims otherwise is broken or hostile.
-_MAX_WALK_DEPTH = 32
-_MAX_WALK_PATH = 1024
-_MAX_WALK_ENTRIES = 100000
+# After either of these a batch stops: the reader is not answering, or it did
+# not confirm a change, so what is on the card is no longer known.
+_STOPS_BATCH = (DeviceUnreachableError, OutcomeUnknownError)
 
 
-def _walk(client: DeviceClient, top: str) -> Iterator[Tuple[str, List[RemoteEntry], List[RemoteEntry]]]:
-    """DeviceClient.walk with a depth limit, a size limit and a cycle guard, so
-    ls -R, pull and rm -r always end, whatever the listing claims."""
-    base_depth = top.rstrip("/").count("/")
-    seen: Set[str] = set()
-    entries = 0
-    for dir_path, subdirs, files in client.walk(top):
-        key = dir_path.lower()
-        entries += len(subdirs) + len(files)
-        if (key in seen or dir_path.rstrip("/").count("/") - base_depth > _MAX_WALK_DEPTH
-                or len(dir_path) > _MAX_WALK_PATH or entries > _MAX_WALK_ENTRIES):
-            raise DeviceError(
-                "The reader's listing of %s is implausibly deep or large (more than %d levels, "
-                "%d items, or a folder listed twice), so xpoint stopped reading it."
-                % (top, _MAX_WALK_DEPTH, _MAX_WALK_ENTRIES),
-                hint="Check that the address is really the reader; list one folder at a time "
-                     "with xpoint ls.")
-        seen.add(key)
-        yield dir_path, subdirs, files
+def _not_attempted(stopped: XPointError) -> str:
+    if isinstance(stopped, OutcomeUnknownError):
+        return "Not attempted: the reader did not confirm an earlier change."
+    return "Not attempted: the reader stopped answering."
 
 
 class _Failed(XPointError):
@@ -205,7 +188,14 @@ def _finish_multi(ctx: "_Context", failures: Sequence[XPointError], succeeded: i
         ctx.error("failed: %s" % _brief(str(failure)))
     if succeeded == 0 and len({f.code for f in failures}) == 1:
         raise _Failed("All %d items failed." % len(failures), first)
-    raise PartialFailureError("%d of %d items failed." % (len(failures), len(failures) + succeeded))
+    message = "%d of %d items failed." % (len(failures), len(failures) + succeeded)
+    if any(isinstance(f, OutcomeUnknownError) for f in failures):
+        # Repeating the command blindly is not safe: one change may have been made.
+        raise PartialFailureError(
+            message, hint="The reader did not confirm one change, so it may or may not have "
+                          "been made. Check with xpoint ls before repeating anything; see "
+                          "'failed' for each item.")
+    raise PartialFailureError(message)
 
 
 class _Progress:
@@ -392,7 +382,7 @@ class _RemoteView:
             return known
         try:
             actual = self._ensure(path)
-        except DeviceUnreachableError:
+        except _STOPS_BATCH:
             raise
         except XPointError as exc:
             self._ensured[key] = exc
@@ -435,12 +425,7 @@ def _cmd_find(ctx: _Context) -> None:
         devices = _discovery.discover(timeout=seconds, http_port=port)
     else:
         devices = _discovery.discover(timeout=seconds)
-    found = []
-    for device in devices:
-        item = device.to_dict()
-        item["hostname"] = _config.safe_hostname(device.hostname)
-        found.append(item)
-    ctx.result["devices"] = found
+    ctx.result["devices"] = [d.to_dict() for d in devices]
     if not devices:
         raise DeviceNotFoundError(
             "No reader was found on this network. Wake the reader, open File Transfer and wait "
@@ -455,9 +440,8 @@ def _cmd_find(ctx: _Context) -> None:
             mode = {"STA": "on Wi-Fi", "AP": "hotspot"}.get(status.mode or "", status.mode or "")
             if mode:
                 parts.append(mode)
-        hostname = _config.safe_hostname(device.hostname)
-        if hostname:
-            parts.append(hostname)
+        if device.hostname:
+            parts.append(device.hostname)
         ctx.out("  ".join(parts))
 
 
@@ -525,7 +509,7 @@ def _cmd_ls(ctx: _Context) -> None:
     if not entry.is_dir:
         entries = [entry]
     elif args.recursive:
-        for _dir, subdirs, files in _walk(client, entry.path):
+        for _dir, subdirs, files in client.walk(entry.path):
             entries.extend(subdirs)
             entries.extend(files)
     else:
@@ -675,7 +659,7 @@ def _cmd_send(ctx: _Context) -> None:
             if stopped is not None:
                 failures.append(stopped)
                 failed.append(_failure_item(stopped, local=job.shown, remote=target,
-                                            message="Not attempted: the reader stopped answering."))
+                                            message=_not_attempted(stopped)))
                 continue
             progress = None
             try:
@@ -710,7 +694,7 @@ def _cmd_send(ctx: _Context) -> None:
                 if progress is not None:
                     progress.finish()
                 _fail(job.shown, target, exc)
-                if isinstance(exc, DeviceUnreachableError):
+                if isinstance(exc, _STOPS_BATCH):
                     stopped = exc
             except KeyboardInterrupt:
                 if progress is not None:
@@ -723,7 +707,7 @@ def _cmd_send(ctx: _Context) -> None:
                 break
             try:
                 view.ensure_dir(remote_folder)
-            except DeviceUnreachableError as exc:
+            except _STOPS_BATCH as exc:
                 _fail(local_folder, remote_folder, exc)
                 stopped = exc
             except XPointError as exc:
@@ -778,7 +762,7 @@ def _collect_remote_files(client: DeviceClient, top: RemoteEntry
     folders: List[List[str]] = []
     unsafe: List[str] = []
     base = "" if top.path == "/" else top.path
-    for dir_path, subdirs, dir_files in _walk(client, top.path):
+    for dir_path, subdirs, dir_files in client.walk(top.path):
         rel = dir_path[len(base):].strip("/")
         parts = _local_parts(rel)
         if parts is None:
@@ -871,7 +855,7 @@ def _cmd_pull(ctx: _Context) -> None:
         if stopped is not None:
             failures.append(stopped)
             failed.append(_failure_item(stopped, remote=entry.path, local=str(local),
-                                        message="Not attempted: the reader stopped answering."))
+                                        message=_not_attempted(stopped)))
             continue
         progress = None
         try:
@@ -886,19 +870,11 @@ def _cmd_pull(ctx: _Context) -> None:
                     raise LocalPathError(
                         "%s already exists on this computer. Use --overwrite to replace it or "
                         "--skip-existing to leave it." % local)
-            part = local.with_name(local.name + ".part")
-            if os.path.lexists(str(part)):
-                # The download is staged under this name; never write over or through it.
-                raise LocalPathError(
-                    "Cannot save %s: %s already exists on this computer, and xpoint needs that "
-                    "name for its temporary file. --overwrite does not cover it."
-                    % (entry.path, part),
-                    hint="Move or remove that .part file, or pull into another folder with --to.")
             size = entry.size
             if not dry:
                 progress = ctx.progress(entry.name)
                 size = client.download(entry.path, local, overwrite=bool(args.overwrite),
-                                       progress=progress)
+                                       progress=progress, expected_size=entry.size)
                 if progress is not None:
                     progress.finish()
             pulled.append({"remote": entry.path, "local": str(local), "size": size})
@@ -908,7 +884,7 @@ def _cmd_pull(ctx: _Context) -> None:
             if progress is not None:
                 progress.finish()
             _fail(entry.path, local, exc)
-            if isinstance(exc, DeviceUnreachableError):
+            if isinstance(exc, _STOPS_BATCH):
                 stopped = exc
         except KeyboardInterrupt:
             if progress is not None:
@@ -978,7 +954,7 @@ def _cmd_rm(ctx: _Context) -> None:
             if args.recursive:
                 files: List[str] = []
                 folders: List[str] = []
-                for dir_path, _subdirs, dir_files in _walk(client, entry.path):
+                for dir_path, _subdirs, dir_files in client.walk(entry.path):
                     folders.append(dir_path)
                     files.extend(f.path for f in dir_files)
                 folders.sort(key=lambda p: (-p.count("/"), p.lower()))
@@ -1005,7 +981,7 @@ def _cmd_rm(ctx: _Context) -> None:
             if stopped is not None:
                 failures.append(stopped)
                 failed.append(_failure_item(
-                    stopped, path=path, message="Not attempted: the reader stopped answering."))
+                    stopped, path=path, message=_not_attempted(stopped)))
                 continue
             try:
                 if is_folder and any(b.lower().startswith(path.lower() + "/") for b in broken):
@@ -1023,7 +999,7 @@ def _cmd_rm(ctx: _Context) -> None:
             except XPointError as exc:
                 broken.append(path)
                 _fail(path, exc)
-                if isinstance(exc, DeviceUnreachableError):
+                if isinstance(exc, _STOPS_BATCH):
                     stopped = exc
     if dry:
         ctx.info("Dry run, nothing was deleted: %s and %s would be removed."
@@ -1154,7 +1130,12 @@ def _cmd_mkdir(ctx: _Context) -> None:
             planned.add(path.lower())
         return True
 
+    stopped: Optional[XPointError] = None
     for path in paths:
+        if stopped is not None:
+            failures.append(stopped)
+            failed.append(_failure_item(stopped, path=path, message=_not_attempted(stopped)))
+            continue
         try:
             _refuse_protected(path, "create")
             if dry:
@@ -1172,6 +1153,8 @@ def _cmd_mkdir(ctx: _Context) -> None:
         except XPointError as exc:
             failures.append(exc)
             failed.append(_failure_item(exc, path=path))
+            if isinstance(exc, OutcomeUnknownError):
+                stopped = exc
     _finish_multi(ctx, failures, len(created) + len(existing))
 
 
@@ -1183,15 +1166,6 @@ _FALSE_WORDS = ("off", "false", "no", "0")
 
 def _is_secret(setting: Setting) -> bool:
     return setting.has_password is not None
-
-
-def _setting_json(setting: Setting) -> Dict[str, Any]:
-    """One setting for --json. The value of a secret setting is never included,
-    whatever the reader sent; has_password says whether one is stored."""
-    item = setting.to_dict()
-    if _is_secret(setting):
-        item["value"] = None
-    return item
 
 
 def _allowed(setting: Setting) -> str:
@@ -1274,7 +1248,7 @@ def _cmd_settings(ctx: _Context) -> None:
             raise _invalid_setting("%r is not a setting name." % key)
     client = ctx.connect()
     settings = client.get_settings(keys or None)
-    ctx.result["settings"] = [_setting_json(s) for s in settings]
+    ctx.result["settings"] = [s.to_dict() for s in settings]
     if keys:
         found = {s.key for s in settings}
         missing = [k for k in keys if k not in found]
@@ -1282,7 +1256,7 @@ def _cmd_settings(ctx: _Context) -> None:
             raise _invalid_setting("The reader has no such setting: %s." % ", ".join(missing))
         order = {key: index for index, key in enumerate(keys)}
         settings = sorted(settings, key=lambda s: order.get(s.key, len(order)))
-        ctx.result["settings"] = [_setting_json(s) for s in settings]
+        ctx.result["settings"] = [s.to_dict() for s in settings]
     _print_settings(ctx, settings, detailed=(action == "list"))
 
 
@@ -1323,7 +1297,7 @@ def _settings_set(ctx: _Context) -> None:
         else:
             changed.append({"key": key, "old": setting.value, "new": new})
     ctx.result["changed"] = changed
-    ctx.result["settings"] = [_setting_json(definitions[key]) for key, _ in pairs]
+    ctx.result["settings"] = [definitions[key].to_dict() for key, _ in pairs]
 
     def _new_value(key: str, new: Union[int, str]) -> str:
         setting = definitions[key]
@@ -1345,7 +1319,7 @@ def _settings_set(ctx: _Context) -> None:
 
     applied = client.set_settings(values)
     after = client.get_settings([key for key, _ in pairs])
-    ctx.result["settings"] = [_setting_json(s) for s in after]
+    ctx.result["settings"] = [s.to_dict() for s in after]
     by_key = {s.key: s for s in after}
     wrong: List[str] = []
     for key, _raw in pairs:

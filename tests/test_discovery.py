@@ -100,8 +100,15 @@ class UdpReplies(support.TempDirCase):
         return discovery.udp_discover(0.15, port=responder.port, addresses=["127.0.0.1"])
 
     def test_reply_parsing(self):
-        found = self.discover(b"crosspoint (on My (odd) Host; v2);8181")
-        self.assertEqual([(d.host, d.hostname) for d in found], [("127.0.0.1", "My (odd) Host; v2")])
+        found = self.discover(b"crosspoint (on My-Reader_2.lan);8181")
+        self.assertEqual([(d.host, d.hostname) for d in found], [("127.0.0.1", "My-Reader_2.lan")])
+
+    def test_odd_host_name_is_dropped_but_the_reader_is_kept(self):
+        """Architecture section 17: only [A-Za-z0-9._-]{1,63} is passed on as a host name."""
+        for raw in (b"crosspoint (on My (odd) Host; v2);8181", b"crosspoint (on " + b"h" * 64 + b");81",
+                    b"crosspoint (on a\x1b[2Jb);81", "crosspoint (on caf\u00e9);81".encode("utf-8")):
+            found = self.discover(raw)
+            self.assertEqual([(d.host, d.hostname) for d in found], [("127.0.0.1", None)], raw[:40])
 
     def test_fallback_hostname(self):
         found = self.discover(b"crosspoint (on crosspoint);81")
