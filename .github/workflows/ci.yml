@@ -1,8 +1,13 @@
 name: CI
 
+# Runs on main and on pull requests that are ready for review. Work in
+# progress stays in a draft pull request, which is not tested here, so a
+# half-finished branch does not send a failure notice.
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # The tests only need to read the repository. No secrets are used.
 permissions:
@@ -15,6 +20,7 @@ concurrency:
 jobs:
   test:
     name: Tests (Python ${{ matrix.python-version }})
+    if: github.event_name == 'push' || github.event.pull_request.draft == false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
