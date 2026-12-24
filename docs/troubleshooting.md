@@ -130,8 +130,8 @@ effect.
 
 To stay safe against a device that misbehaves, a single download is capped
 at 4 GiB (the largest file the SD card can hold anyway), and recursive
-listings stop at 32 folder levels or 100,000 entries. A real card should
-never reach these.
+listings stop at 32 folder levels or 100,000 entries (error code
+`device_error`). A real card should never reach these.
 
 ## A transfer stopped with "connection lost"
 

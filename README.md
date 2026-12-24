@@ -171,7 +171,7 @@ $ xpoint ls --json /Nope
 | 2 | Bad usage, invalid path, local file problem, or `rm` without `--yes` |
 | 3 | Reader not found or not reachable |
 | 4 | The reader refused the request (not found, already exists, protected) |
-| 5 | A transfer failed or was cut short |
+| 5 | A transfer failed or was cut short, or the reply to a change was lost so its result is unknown |
 | 6 | Some items worked and some did not |
 | 130 | Interrupted |
 
