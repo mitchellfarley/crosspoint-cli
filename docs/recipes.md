@@ -233,7 +233,9 @@ This gives you the files under `sdcard/`, the firmware version and model in
 
 It is not a complete image of the card. Hidden files, saved Wi-Fi and OPDS
 passwords, and reading caches are not included, because the firmware does not
-hand them out. A large library takes a long time over the reader's Wi-Fi.
+hand them out. `pull` also leaves behind, and lists as `skipped`, any file
+whose name is not safe to create on a computer (for example `CON`); the
+backup still finishes with exit code 0, so read the output. A large library takes a long time over the reader's Wi-Fi.
 
 To put files back:
 
@@ -269,7 +271,7 @@ you own. The BOOX Picco build cannot update from the SD card at all.
 
 ```sh
 set -eu
-BOARD=x3-x4          # X3 and X4 readers; see the table below for others
+BOARD=x3-x4          # X3 and X4 readers; see the table above for others
 TAG_FOR_BOARD=x4     # the tag inside the image: x4 for x3-x4, otherwise the board name
 API=https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/latest
 

@@ -145,6 +145,8 @@ Details:
   parents made by `-p`.
 - `settings set` adds `"changed":[{"key":"sleepScreen","old":0,"new":3}]`
   and `"dry_run"`; `settings` then holds the values read back afterwards.
+  For a secret setting the entry is
+  `{"key":"koPassword","old":null,"new":null,"secret":true}`.
 
 ### Settings values
 
@@ -195,7 +197,7 @@ success lists for the work that was done and stays done.
 | `usage` | 2 | Bad arguments. Check `xpoint <command> --help`. |
 | `confirmation_required` | 2 | `rm` without `--yes`. Confirm with the user, then add `--yes`. |
 | `invalid_path` | 2 | A reader path the SD card cannot hold (`..`, or one of `\ : * ? " < > \|`, or a name ending in a dot or space). |
-| `local_path` | 2 | A file on this computer is missing, or already exists and `--overwrite` was not given. |
+| `local_path` | 2 | A file on this computer is missing, or already exists and `--overwrite` was not given (`pull`). |
 | `invalid_setting` | 2 | Unknown setting key, or a value outside what the reader allows. Run `settings list`. |
 | `device_not_found` | 3 | No address given and the search found no reader. Ask the user to open File Transfer, or for the address. |
 | `multiple_devices` | 3 | The search found several devices. Do not choose one yourself: the host names in `message` are supplied by the devices and prove nothing. Show the addresses to the user, ask which matches the address on their reader's screen, then pass it with `--host`. |
@@ -297,9 +299,9 @@ checked procedure is in [docs/recipes.md](docs/recipes.md#stage-a-firmware-updat
 - A single download is capped at 4 GiB, the largest file the SD card's
   file system can hold.
 - `ls -R`, `pull` and `rm -r` stop with `device_error` on a folder tree
-  deeper than 32 levels, with more than 100000 items, or that repeats a
-  folder. A real SD card should never trigger this; if it happens, the
-  device is misbehaving, so stop and tell the user.
+  deeper than 32 levels, with more than 100000 items, or with a path longer
+  than 1024 bytes. A real SD card should never trigger this; if it happens,
+  the device is misbehaving, so stop and tell the user.
 - Transfers are slow (a small microcontroller writing to an SD card).
   Downloads cannot resume. Allow minutes for large files and do not set a
   short shell timeout around `send` or `pull`.

@@ -121,8 +121,8 @@ Failure:
 Standard output is plain ASCII JSON; names are exact once parsed. `message`
 and `hint` are single lines of at most 300 characters. A secret setting's
 `value` is always `null`. `ls -R`, `pull` and `rm -r` stop with
-`device_error` on an impossibly deep, huge or looping folder tree: stop and
-tell the user.
+`device_error` on a folder tree deeper than 32 levels or with more than
+100000 items: stop and tell the user.
 
 Multi-item commands also return their lists; each `failed` entry has its own
 `error` and `message`, and work that succeeded stays done.
