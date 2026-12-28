@@ -7,9 +7,11 @@ source. (If you are here to change this repository's code, read
 [CONTRIBUTING.md](CONTRIBUTING.md) instead.)
 
 `xpoint` is an unofficial community tool. It was written from the firmware
-source at tag 2.1.0 and tested against a simulated reader only. **It has not
-been verified on real hardware.** Tell the user this once if they are about
-to rely on it, and prefer `--dry-run` before the first real change.
+source at tag 2.1.0. Its automated tests use a simulated reader. Every
+command has also been run by hand on one physical Xteink X4 over Wi-Fi,
+with firmware 2.0.0 and again with 2.1.0. **The reader's own hotspot and
+other models have not been checked on hardware.** Tell the user this once if they
+are about to rely on it, and prefer `--dry-run` before the first real change.
 
 ## Before you start
 
@@ -94,6 +96,12 @@ Global options, accepted before or after the command: `--host HOST`,
 | `xpoint settings list` | Every setting with its type and allowed values. | no |
 | `xpoint settings get [KEY...]` | Current values (all settings when no key is given). | no |
 | `xpoint settings set [--dry-run] KEY=VALUE...` | Change settings. | yes |
+| `xpoint fonts list` | The extra font families installed on the SD card. | no |
+| `xpoint fonts add [--family NAME] [--overwrite \| --skip-existing] [--dry-run] SRC...` | Install font files. A folder is one family, named after the folder. A file named `Family_SIZE.cpfont` goes to that family; otherwise pass `--family`. | yes |
+| `xpoint fonts rm [-y] [--dry-run] FAMILY...` | Delete whole font families. Needs `-y` (`--yes`). | yes |
+| `xpoint sleep list` | The sleep screen images, and whether the reader shows them. | no |
+| `xpoint sleep add [--overwrite \| --skip-existing] [--dry-run] IMAGE...` | Send `.bmp` pictures to the reader's `/sleep` folder (created if missing). | yes |
+| `xpoint sleep rm [-y] [--dry-run] NAME...` | Delete sleep images by name, as `sleep list` shows them. Needs `-y` (`--yes`). | yes |
 
 ### Success output
 
@@ -112,6 +120,12 @@ rm        {"ok":true,"command":"rm","dry_run":false,"deleted":["/Old/a.epub","/O
 mv        {"ok":true,"command":"mv","dry_run":false,"source":"/Books/Short Stories","destination":"/Books/Stories","method":"dav_move"}
 mkdir     {"ok":true,"command":"mkdir","dry_run":false,"created":["/Comics"],"existing":[],"failed":[]}
 settings  {"ok":true,"command":"settings","action":"get","settings":[{"key":"sleepScreen","name":"Sleep Screen","category":"Display","type":"enum","value":0,"options":["Dark","Light","Custom","Cover"],"min":null,"max":null,"step":null,"has_password":null}]}
+fonts     {"ok":true,"command":"fonts","action":"list","families":[{"name":"Literata","sizes":[12,14,16,18],"size":2451968,"files":[{"name":"Literata_12.cpfont","size":512000}]}],"max_families":128,"vector_fonts":false}
+fonts     {"ok":true,"command":"fonts","action":"add","dry_run":false,"sent":[{"local":"Literata/Literata_12.cpfont","family":"Literata","name":"Literata_12.cpfont","size":512000}],"skipped":[],"failed":[],"bytes":512000,"families":[...]}
+fonts     {"ok":true,"command":"fonts","action":"rm","dry_run":false,"deleted":["Literata"],"failed":[]}
+sleep     {"ok":true,"command":"sleep","action":"list","folder":"/sleep","images":[{"name":"beach.bmp","path":"/sleep/beach.bmp","size":48062,"is_dir":false,"is_epub":false}],"sleep_screen":"Custom","single_image":null,"shown":true}
+sleep     {"ok":true,"command":"sleep","action":"add","dry_run":false,"folder":"/sleep","sent":[{"local":"beach.bmp","remote":"/sleep/beach.bmp","size":48062,"width":480,"height":800}],"skipped":[],"failed":[],"bytes":48062,"sleep_screen":"Custom","single_image":null}
+sleep     {"ok":true,"command":"sleep","action":"rm","dry_run":false,"folder":"/sleep","deleted":["/sleep/beach.bmp"],"failed":[]}
 ```
 
 Details:
@@ -147,6 +161,65 @@ Details:
   and `"dry_run"`; `settings` then holds the values read back afterwards.
   For a secret setting the entry is
   `{"key":"koPassword","old":null,"new":null,"secret":true}`.
+
+### Fonts
+
+- Run `xpoint fonts list --json` first. `vector_fonts` says what the reader
+  takes: `false` (the Xteink X3 and X4, and most readers) means **only
+  `.cpfont` files**; `true` means `.ttf` and `.otf` files too. `xpoint` does
+  not convert fonts. Ready-made `.cpfont` families are published by the
+  firmware project; see
+  [docs/recipes.md](docs/recipes.md#install-an-official-font).
+- `sizes` are point sizes; `[0]` means a font file that has no fixed size.
+  `size` is the family's total in bytes. `max_families` is the most families
+  the reader takes.
+- `fonts add`: a family name may hold only letters, digits, `-` and `_`. So
+  may a file name before its extension; a space in a file name becomes `_`.
+  Each file is checked on this computer before anything is sent (extension,
+  name, and the marker at the start of the file); a file that fails is
+  listed under `failed` with `usage`.
+- The reader itself replaces a font file of the same name without asking.
+  `xpoint` looks first: a file already in that family is `already_exists`
+  unless you pass `--overwrite` or `--skip-existing`. Each `skipped` item is
+  `{local, reason}`.
+- After sending, `xpoint` reads the font list again and fails a file
+  (`transfer_failed`) that the reader does not list with the right size. On
+  success `families` holds the list read back afterwards.
+- `fonts rm` deletes the whole family, every size. A name that is not
+  installed is `not_found`. Deleting needs `--yes`
+  (`confirmation_required` without it).
+- Installing a font does not select it. Choose it with
+  `xpoint settings set fontFamily=NAME`: the family appears as an option of
+  the `fontFamily` setting once it is installed. Do not delete the family
+  that `fontFamily` currently names without telling the user; set another
+  font first.
+
+### Sleep images
+
+- The reader shows a custom picture while asleep only when its
+  `sleepScreen` setting is `Custom` or `Cover + Custom`. `sleep list` and
+  `sleep add` report the current label as `sleep_screen` (`null` if the
+  reader does not say), and `sleep list` reports `shown`. To turn the
+  pictures on: `xpoint settings set "sleepScreen=Custom"`. That changes what
+  the user sees, so ask first.
+- The reader picks one picture at random from the folders `/.sleep` and
+  `/sleep`. `xpoint` adds to and deletes from `/sleep` only. Pictures in the
+  hidden `/.sleep` are listed when the reader reports them, but
+  `sleep rm` refuses them (`protected_path`).
+- A single file `/sleep.bmp` in the top folder overrides both folders.
+  `single_image` is `"/sleep.bmp"` when it exists, otherwise `null`. Remove
+  it with `xpoint rm --yes /sleep.bmp` if the user wants the folder used.
+- `sleep add` takes `.bmp` files only and checks each header on this
+  computer: uncompressed, with 1, 2, 4, 8, 24 or 32 bits per pixel. Anything
+  else is listed under `failed` with `usage`; convert the picture to an
+  uncompressed BMP with another tool first. `width` and `height` are the
+  picture's size in pixels. The reader scales a picture that is not the size
+  of its screen (480 x 800 on the X4), which makes the first sleep slower.
+- A picture already in `/sleep` is `already_exists` unless you pass
+  `--overwrite` or `--skip-existing`. Each `skipped` item is
+  `{local, remote, reason}`.
+- `sleep rm` takes the file name (`beach.bmp`) or its path in `/sleep`. A
+  name that is not there is `not_found`.
 
 ### Settings values
 
@@ -185,7 +258,8 @@ output only: it is always exactly one JSON object. The one thing that may
 appear on standard error with `--json` is a warning about old or forked
 firmware; pass `--quiet` to silence it.
 
-Commands that take several items (`send`, `pull`, `rm`, `mkdir`) also
+Commands that take several items (`send`, `pull`, `rm`, `mkdir`,
+`fonts add`, `fonts rm`, `sleep add`, `sleep rm`) also
 include their result lists on failure. Each `failed` entry has the item's
 path fields plus its own `error` and `message`. The top-level `error` is the items' own code only when
 nothing succeeded and every failure has the same code. Otherwise it is
@@ -195,7 +269,7 @@ success lists for the work that was done and stays done.
 | `error` | Exit | Meaning and what to do |
 |---|---|---|
 | `usage` | 2 | Bad arguments. Check `xpoint <command> --help`. |
-| `confirmation_required` | 2 | `rm` without `--yes`. Confirm with the user, then add `--yes`. |
+| `confirmation_required` | 2 | `rm`, `fonts rm` or `sleep rm` without `--yes`. Confirm with the user, then add `--yes`. |
 | `invalid_path` | 2 | A reader path the SD card cannot hold (`..`, or one of `\ : * ? " < > \|`, or a name ending in a dot or space). |
 | `local_path` | 2 | A file on this computer is missing, or already exists and `--overwrite` was not given (`pull`). |
 | `invalid_setting` | 2 | Unknown setting key, or a value outside what the reader allows. Run `settings list`. |
@@ -306,8 +380,10 @@ checked procedure is in [docs/recipes.md](docs/recipes.md#stage-a-firmware-updat
   Downloads cannot resume. Allow minutes for large files and do not set a
   short shell timeout around `send` or `pull`.
 - `xpoint` warns on standard error, and carries on, when the reader reports
-  firmware older than 2.1.0 or a fork.
-- Saved Wi-Fi networks, OPDS servers, fonts and plugins cannot be managed.
+  firmware older than 2.0.0 or a fork.
+- Fonts and pictures are sent as they are: no font conversion and no image
+  conversion.
+- Saved Wi-Fi networks, OPDS servers and plugins cannot be managed.
 
 More help for people: [docs/troubleshooting.md](docs/troubleshooting.md).
 The protocol: [docs/device-api.md](docs/device-api.md).

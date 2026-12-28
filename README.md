@@ -5,7 +5,8 @@
 
 `xpoint` is a small command-line tool that lets AI agents and scripts operate
 an e-reader running the CrossPoint Reader firmware: list, send, fetch, move
-and delete files, and read or change settings, over Wi-Fi.
+and delete files, manage fonts and sleep screen images, and read or change
+settings, over Wi-Fi.
 
 > **Unofficial community tool.** This project is not affiliated with, endorsed
 > by, or supported by the CrossPoint Reader project or Xteink. All credit for
@@ -20,14 +21,18 @@ and delete files, and read or change settings, over Wi-Fi.
 
 ## Status
 
-**Version 0.1.0. Early, and not yet verified on real hardware.**
+**Version 0.1.0. Early. Checked on one real reader so far.**
 
 - It was written by reading the
   [firmware source](https://github.com/crosspoint-reader/crosspoint-reader)
-  at tag 2.1.0, and is tested against a simulated reader written from that
-  same source. No physical device was available.
-- So it should work with firmware 2.1.0, but nobody has confirmed that yet.
-  Where the simulator and a real reader differ, this tool will be wrong.
+  at tag 2.1.0. Its automated tests run against a simulated reader written
+  from that same source.
+- On 2026-12-28 every command was run by hand against a physical Xteink X4
+  joined to a Wi-Fi network, first with CrossPoint 2.0.0 and then with
+  2.1.0, and worked.
+- Not yet checked on hardware: the reader's own hotspot, the X3 and other
+  models. Where the simulator and a real reader differ there,
+  this tool will be wrong.
 - It has not yet been tried with any particular AI agent on a real task.
 - Most of the code and documentation was written with an AI coding assistant
   (Claude), working from the firmware source.
@@ -47,7 +52,7 @@ plugin, or WebDAV. There is no official command-line client.
 Google Antigravity, to "put this book on my reader" or "tidy up the Books
 folder", and have it do so safely. It is built for that user first:
 
-- **Nine small commands** that each do one thing, and nothing else.
+- **Eleven small commands** that each do one thing, and nothing else.
 - **It never asks a question**, so an agent is never left waiting. Deleting
   needs `--yes`; replacing a file needs `--overwrite`.
 - **`--json` everywhere**: one JSON object for success or failure, with a
@@ -61,7 +66,8 @@ It works just as well from a shell script or by hand.
 
 - Python 3.9 or newer.
 - A reader running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
-  firmware (written against 2.1.0), **awake and showing its File Transfer
+  firmware (written against 2.1.0, checked on a reader running 2.0.0 and 2.1.0),
+  **awake and showing its File Transfer
   screen**. The reader only answers while that screen is open.
 - The computer on the same network as the reader, or joined to the reader's
   own hotspot.
@@ -97,8 +103,9 @@ unrelated, so do not `pip install xpoint`.
 
 Agents decide for themselves which commands they may run without asking you.
 A sensible setup allows the read-only commands (`find`, `info`, `ls`,
-`settings list`, `settings get`) freely and has the agent check with you
-before `rm --yes`, `--overwrite` and `settings set`.
+`settings list`, `settings get`, `fonts list`, `sleep list`) freely and has
+the agent check with you before anything with `--yes` or `--overwrite`, and
+before `settings set`.
 
 ## Use it yourself
 
@@ -121,6 +128,22 @@ sent  Moby Dick.epub -> /Books/Moby Dick.epub (1.2 MB)
 $ xpoint rm /Books/Frankenstein.epub
 error: Refusing to delete 1 item without --yes.
 hint: Re-run with --yes, or use --dry-run to see what would be deleted.
+
+$ xpoint fonts add ./Literata
+added  ./Literata/Literata_12.cpfont -> font family Literata (390.6 KB)
+added  ./Literata/Literata_14.cpfont -> font family Literata (390.6 KB)
+2 added, 0 skipped, 0 failed (781.3 KB).
+Choose the font on the reader, or with: xpoint settings set fontFamily=NAME
+
+$ xpoint fonts list
+Literata  12, 14 pt  (2 files, 781.3 KB)
+
+$ xpoint sleep add beach.bmp
+added  beach.bmp -> /sleep/beach.bmp (46.9 KB, 480 x 800)
+1 added, 0 skipped, 0 failed (46.9 KB).
+
+$ xpoint sleep list
+   46.9 KB  /sleep/beach.bmp
 ```
 
 (Sample output captured from the real command talking to the simulated
@@ -139,10 +162,13 @@ reader, with the address changed to a typical home one.)
 | `xpoint mv SRC DST` | Move or rename; never overwrites |
 | `xpoint mkdir [-p] PATH...` | Create folders |
 | `xpoint settings list \| get [KEY...] \| set KEY=VALUE...` | Read and change settings |
+| `xpoint fonts list \| add [--family NAME] SRC... \| rm --yes FAMILY...` | Show, install and delete the extra fonts on the SD card |
+| `xpoint sleep list \| add IMAGE.bmp... \| rm --yes NAME...` | Show, add and delete the pictures shown while the reader sleeps |
 
 Global options: `--host HOST`, `--port N`, `--timeout SECONDS`, `--json`,
-`-q/--quiet`, `-v/--verbose`. `send`, `pull`, `rm`, `mv`, `mkdir` and
-`settings set` also take `--dry-run`. Run `xpoint COMMAND --help` for each
+`-q/--quiet`, `-v/--verbose`. `send`, `pull`, `rm`, `mv`, `mkdir`,
+`settings set`, and the `add` and `rm` actions of `fonts` and `sleep` also
+take `--dry-run`. Run `xpoint COMMAND --help` for each
 command's options and an example.
 
 The full reference, with the JSON output of every command, the error codes
@@ -168,7 +194,7 @@ $ xpoint ls --json /Nope
 |---|---|
 | 0 | Success |
 | 1 | Internal error |
-| 2 | Bad usage, invalid path, local file problem, or `rm` without `--yes` |
+| 2 | Bad usage, invalid path, local file problem, or a delete without `--yes` |
 | 3 | Reader not found or not reachable |
 | 4 | The reader refused the request (not found, already exists, protected) |
 | 5 | A transfer failed or was cut short, or the reply to a change was lost so its result is unknown |
@@ -180,7 +206,8 @@ $ xpoint ls --json /Nope
 There is no `sync`, `backup`, `convert` or `firmware` command. Each is a few
 lines built from the commands above and ordinary tools; see
 [docs/recipes.md](docs/recipes.md) for mirroring a folder, backing up the SD
-card, sending a web page or note, and staging a firmware update.
+card, sending a web page or note, installing an official font, and staging
+a firmware update.
 
 Limits that come from the firmware, not from this tool:
 
@@ -191,10 +218,14 @@ Limits that come from the firmware, not from this tool:
   the SD card; a person then installs it on the reader.
 - **One request at a time.** Do not run two `xpoint` commands at once.
 - Hidden files (names starting with a dot) cannot be downloaded or changed.
+- **Fonts must be in the reader's own format.** The X3 and X4 take only
+  `.cpfont` files; `xpoint` does not convert fonts. Sleep images must be
+  uncompressed `.bmp` files; `xpoint` does not convert pictures.
 
 ## Safety and security
 
-- Nothing on the reader is deleted without `rm --yes`. Nothing is
+- Nothing on the reader is deleted without `--yes` (`rm`, `fonts rm`,
+  `sleep rm`). Nothing is
   overwritten, on the reader or the computer, without `--overwrite`.
   Deleted files are gone; the reader has no recycle bin.
 - With an address given, `xpoint` contacts only that address. Without one
@@ -231,14 +262,16 @@ talks to the reader: [docs/how-it-works.md](docs/how-it-works.md) and
 
 | Firmware | Status |
 |---|---|
-| [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) 2.1.0 | Tested against the simulated reader only. **Not yet confirmed on hardware.** |
-| Other CrossPoint Reader versions | Untested. `xpoint` warns when the version is older than 2.1.0. |
+| [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) 2.0.0 | Every command checked by hand on a physical Xteink X4 over Wi-Fi (2026-12-28). |
+| CrossPoint Reader 2.1.0 | The version the tool was written against. Every command checked by hand on the same X4 over Wi-Fi (2026-12-28). |
+| Other CrossPoint Reader versions | Untested. `xpoint` warns when the version is older than 2.0.0. |
 | Forks | Untested. `xpoint` warns when the reader reports a different firmware family. |
 | Stock Xteink firmware | Not supported |
 
 ## Contributing
 
-Reports from people with a real reader are the most useful thing right now.
+Reports from people with a real reader, above all other models and firmware
+versions, are the most useful thing right now.
 See [CONTRIBUTING.md](CONTRIBUTING.md). The tool is meant to stay small:
 new commands will usually be declined in favour of a recipe.
 

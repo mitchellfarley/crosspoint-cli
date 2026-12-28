@@ -12,7 +12,8 @@ are coding against the same text.
 
 > **Read section 16 first.** It reduces the scope to nine small commands,
 > makes the CLI agent-first, and overrides anything earlier that conflicts
-> with it.
+> with it. Section 18 then adds two commands (`fonts`, `sleep`), which makes
+> eleven, and records the first check on a real reader.
 
 ## 1. Ground rules
 
@@ -20,8 +21,9 @@ are coding against the same text.
   No `match`, no `X | Y` in runtime-evaluated positions, no `dataclass(slots=…)`.
 - **Zero third-party runtime dependencies.** Standard library only. Tests use
   `unittest` only (no pytest, no requests, no websockets).
-- No physical device exists for testing. Everything must run against
-  `tests/mock_device.py`.
+- The automated tests need no physical device. Everything must run against
+  `tests/mock_device.py`. (Checks on a real reader are done by hand; see
+  section 18.4.)
 - One request at a time to the device; a new TCP connection per request with
   `Connection: close` (API §12). No threads in the client.
 - Type hints on every public function. Public names listed here are the API;
@@ -121,7 +123,7 @@ LIST_TIMEOUT = 30.0             # directory listings, settings
 TRANSFER_TIMEOUT = 60.0         # per socket operation during upload/download
 SYSTEM_NAMES = ("System Volume Information", "XTCache")
 FAT_FORBIDDEN_CHARS = '\\/:*?"<>|'
-MIN_TESTED_VERSION = (2, 1, 0)
+MIN_TESTED_VERSION = (2, 0, 0)        # was (2, 1, 0); see section 18.4
 
 ProgressCallback = Callable[[int, int], None]     # (bytes_done, bytes_total)
 
@@ -482,7 +484,7 @@ and failure → 6.
    which is removed). The device removes its own partial uploads (API §6).
 7. On first contact in any device command, call `status()`; warn on stderr
    (once, not in `--quiet`) when `firmware_family` is not `crosspoint` or the
-   version is below 2.1.0 or unparseable. Never block on it.
+   version is below 2.0.0 (section 18.4) or unparseable. Never block on it.
 
 ### 10.5 Subcommands
 
@@ -716,8 +718,8 @@ reference, safety notes, limitations, credits and prior art), `LICENSE`
 no-dependencies rule, how to report behaviour seen on real hardware),
 `docs/troubleshooting.md` (device asleep, `.local` not resolving on
 Linux/Windows, hotspot mode, firewall blocking UDP 8134, hidden files).
-State clearly everywhere that the tool has been tested against a simulated
-device only until someone confirms it on hardware.
+State clearly everywhere what has and has not been confirmed on hardware
+(section 18.4), and that the automated tests use a simulated device.
 
 Limitations that must be documented: no battery or storage readout; no
 timestamps, so `sync` compares sizes; hidden files are invisible unless the
@@ -801,7 +803,7 @@ except for the WebSocket removal in 16.8.
 
 No dead code: remove flags, helpers, exceptions and fixtures that only the
 removed features used. Nothing else is added in their place; the docs show
-recipes built from the nine commands and ordinary tools.
+recipes built from the remaining commands and ordinary tools.
 
 ### 16.3 No prompts, ever
 
@@ -858,7 +860,7 @@ recipes built from the nine commands and ordinary tools.
   case-insensitively by name; result lists follow argument order, then
   listing order. Consumers must not rely on JSON key order.
 - **Help:** `xpoint --help` is at most 24 lines of at most 80 columns and
-  names all nine commands. Each subcommand's `--help` ends with one line
+  names every command (eleven since section 18). Each subcommand's `--help` ends with one line
   starting `Example: `.
 
 ### 16.5 Error codes and exit codes
@@ -932,7 +934,7 @@ and add to `tests/test_cli.py`:
 ### 16.7 Documentation (docs role)
 
 Replaces §13: a short `README.md`; `AGENTS.md` at the repository root
-(preconditions, the nine commands with JSON shapes, exit codes, the 16.5
+(preconditions, the commands with JSON shapes, exit codes, the 16.5
 error codes, safety rules, recipes for sync, backup, firmware and sending a
 web page or note using other standard tools); `skills/xpoint/SKILL.md`;
 updated `CHANGELOG.md`, `CONTRIBUTING.md`, `docs/troubleshooting.md`. The
@@ -999,3 +1001,121 @@ most 8 UDP responders.
 - `Setting.value` is `None` whenever the device sends `hasPassword`.
 - `DiscoveredDevice.hostname` is `None` unless the UDP name matches
   `[A-Za-z0-9._-]{1,63}`.
+
+
+## 18. Amendments: fonts, sleep images and the first hardware check
+
+Added on 2026-12-28. Where this differs from earlier text, this section
+wins.
+
+### 18.1 Two more commands
+
+The tool is eleven commands: the nine of section 16 plus `fonts` and
+`sleep`. Both follow every rule of section 16: no prompts, `--json`,
+`--dry-run` on the actions that change something, `--yes` to delete, an
+explicit flag to replace. `--yes` now exists on `rm`, `fonts rm` and
+`sleep rm`. `command` in JSON output may also be `fonts` or `sleep`; both
+carry an `action` field (`list`, `add` or `rm`), as `settings` does.
+
+They are commands and not recipes because neither can be composed from the
+other nine: fonts live behind the firmware's own font API (and in a hidden
+folder that `send` refuses), and using the sleep folder correctly needs the
+reader's rules (which folder, which setting, which image format).
+
+```text
+xpoint fonts list
+xpoint fonts add [--family NAME] [--overwrite | --skip-existing] [--dry-run] SRC...
+xpoint fonts rm [-y] [--dry-run] FAMILY...
+xpoint sleep list
+xpoint sleep add [--overwrite | --skip-existing] [--dry-run] IMAGE...
+xpoint sleep rm [-y] [--dry-run] NAME...
+```
+
+### 18.2 `fonts`
+
+Device API: [device-api.md](device-api.md) section 16.
+
+Core (`client.py`): `FontFile`, `FontFamily`, `FontList` (with `find()`,
+which matches a family name exactly and then ignoring case);
+`DeviceClient.list_fonts()`, `upload_font(local_path, family, *, name=None,
+progress=None)` and `delete_font_family(family)`; the pure checks
+`font_family_problem(family)` and `font_file_problem(name, head, *,
+vector_fonts)`; `FONT_FILE_TYPES`. The upload reuses the multipart writer of
+`POST /upload` with the `family` field ahead of the file part.
+
+CLI rules:
+
+- The family of a file is `--family`, else the folder it was found in when
+  `SRC` is a folder, else the part of its name before `_<digits>`
+  (`Literata_12.cpfont` is `Literata`). Otherwise the item fails (`usage`).
+  A folder is not searched recursively; only `.cpfont`, `.ttf` and `.otf`
+  files in it are taken.
+- Before anything is sent, each file is checked the way the firmware checks
+  it: family and file names of letters, digits, `-` and `_`; extension
+  `.cpfont`, or `.ttf`/`.otf` only when the reader reports `vectorFonts`;
+  the marker at the start of the file. A failed check is `usage`.
+- The device replaces a same-named file silently, so the CLI reads the font
+  list first: a file already in the family is `already_exists` unless
+  `--overwrite` or `--skip-existing` is given. A new family beyond
+  `maxFamilies` is `device_error`.
+- After the uploads the font list is read once more. A file the reader does
+  not list with the right size is `transfer_failed`.
+- `fonts rm` reads the list first, because the device answers "ok" for a
+  family that is not installed: an unknown name is `not_found`. After
+  deleting, a family that is still listed is `device_error`.
+
+### 18.3 `sleep`
+
+Device rules: [device-api.md](device-api.md) section 17.
+
+Core: `SLEEP_DIR = "/sleep"`, `SLEEP_DIRS = ("/.sleep", "/sleep")`,
+`SLEEP_ROOT_FILE = "/sleep.bmp"`, and the pure check `bmp_problem(head)`.
+No new requests: listing, upload, mkdir and delete are the existing ones.
+
+CLI rules:
+
+- `xpoint` writes to and deletes from `/sleep` only, and creates it when
+  missing. The hidden `/.sleep` is read for `list` but never changed
+  (section 10.4 rule 4 still holds): `sleep rm` of a picture that is only
+  there is `protected_path`.
+- `sleep add` takes `.bmp` names only and checks the header first: `BM`,
+  uncompressed (or bit masks with 32 bits), 1, 2, 4, 8, 24 or 32 bits per
+  pixel. A failed check is `usage`. There is no image conversion.
+- `list` and `add` read the `sleepScreen` setting and report its label as
+  `sleep_screen`. When it is not `Custom` or `Cover + Custom`, a line on
+  stderr says the pictures are not shown and how to turn them on. The
+  setting is never changed by these commands.
+- `/sleep.bmp` in the top folder overrides both folders on the reader. It is
+  reported as `single_image`, with a warning on stderr.
+- `sleep rm` takes a file name or its `/sleep/...` path; anything with
+  another folder in it is `usage`.
+
+### 18.4 First check on a real reader
+
+On 2026-12-28 every command (`find`, `info`, `ls`, `send`, `pull`, `rm`,
+`mv`, `mkdir`, `settings list`/`get`/`set`, `fonts`, `sleep`) was run by
+hand against a physical Xteink X4 running CrossPoint 2.0.0, joined to a
+Wi-Fi network (`STA` mode), and worked. The same reader was then updated to
+2.1.0 and every command was run again, and worked. Two differences from the simulated
+device were found and fixed:
+
+- Firmware 2.0.0 ignores `GET /api/settings?keys=` (added in 2.1.0) and
+  sends every setting. `get_settings(keys)` now filters the reply itself.
+  The mock does the same when its `version` is below 2.1.0.
+- `mv` and `mkdir` ended an `already_exists` error with the class hint,
+  which names `--overwrite` and `--skip-existing`. Those two commands now
+  get their own hints.
+
+`MIN_TESTED_VERSION` is `(2, 0, 0)`: the warning of section 10.4 rule 7 is
+for firmware older than 2.0.0.
+
+Not yet checked on hardware: the reader's own hotspot (`AP` mode), the X3 and other models, and macOS and Windows as the computer. The
+automated suite still runs against `tests/mock_device.py` only.
+
+### 18.5 Mock device
+
+`tests/mock_device.py` serves `GET /api/fonts`, `POST /api/fonts/upload`
+and `POST /api/fonts/delete` with the firmware's rules (families under
+`/.fonts` and `/fonts`, name and marker checks, silent replace, "ok" for an
+unknown family on delete). `MockDevice.vector_fonts` and
+`MockDevice.max_font_families` set what it reports.

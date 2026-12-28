@@ -2,9 +2,10 @@
 
 `crosspoint-cli` is an unofficial community tool for readers running the
 [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
-firmware. It has been tested against a simulated device only, so some advice
-here comes from reading the firmware source, not from experience with
-hardware. If something behaves differently on your reader, please
+firmware. Its automated tests use a simulated device, and it has been run by
+hand on one real reader (an Xteink X4, firmware 2.0.0, on Wi-Fi). Much of
+the advice here still comes from reading the firmware source, not from
+experience with hardware. If something behaves differently on your reader, please
 [open an issue](https://github.com/mitchellfarley/crosspoint-cli/issues).
 
 Add `-v` to any command to see the requests it makes.
@@ -207,9 +208,43 @@ confirm.
 ## Warnings about the firmware version
 
 `xpoint` prints a warning, and carries on, when the reader reports a version older than
-2.1.0 or a firmware family other than `crosspoint` (a fork). The tool was
-written against 2.1.0; other versions may work but have not been checked.
-Reports either way are welcome.
+2.0.0 or a firmware family other than `crosspoint` (a fork). The tool was
+written against 2.1.0 and checked on a real reader running 2.0.0 and 2.1.0; other
+versions may work but have not been checked. Reports either way are welcome.
+
+## Fonts
+
+- **"it does not start with the CPFONT marker" or "this reader only takes
+  .cpfont files".** Readers without extra memory, the X3 and X4 among them,
+  load only CrossPoint's own `.cpfont` format. `xpoint` does not convert
+  fonts. Ready-made families are in the firmware project's
+  [font releases](https://github.com/crosspoint-reader/crosspoint-fonts);
+  see [recipes.md](recipes.md#install-an-official-font).
+- **"Cannot tell which font family ... belongs to".** Pass `--family NAME`,
+  put the files in a folder named after the family and send the folder, or
+  name the files `Family_SIZE.cpfont`.
+- **The font is installed but the book looks the same.** Installing does
+  not select a font. Run `xpoint settings set fontFamily=NAME`, or choose it
+  on the reader under **Settings → Reader → Font Family**.
+- **The reader answered "Invalid font file".** The reader gives one answer
+  for every kind of refusal. Check the family and file names (letters,
+  digits, `-` and `_` only) and that the file is complete.
+
+## Sleep images
+
+- **The picture never appears.** The reader shows custom pictures only when
+  its Sleep Screen setting is **Custom** or **Cover + Custom**;
+  `xpoint sleep list` tells you. Turn it on with
+  `xpoint settings set "sleepScreen=Custom"`.
+- **Only one picture ever appears.** A file `/sleep.bmp` in the top folder
+  overrides the sleep folders. Remove it with `xpoint rm --yes /sleep.bmp`.
+- **"it is not a BMP image" or "it is a compressed BMP".** The reader reads
+  uncompressed `.bmp` files only. Convert the picture with an image tool
+  first. A picture the size of the reader's screen (480 x 800 on the X4)
+  needs no scaling on the reader.
+- **A picture is listed but `sleep rm` refuses it.** It is in the hidden
+  `/.sleep` folder, which `xpoint` does not change. Remove it on the reader
+  or from the SD card.
 
 ## Reporting a problem
 

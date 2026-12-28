@@ -49,13 +49,25 @@ UI_ROUTES = (
 )
 # Route-table entries that exist on the device but are outside xpoint 0.1.
 UNIMPLEMENTED_ROUTES = {
-    "GET": ("/api/fonts", "/api/opds", "/api/wifi", "/api/plugins",
+    "GET": ("/api/opds", "/api/wifi", "/api/plugins",
             "/api/plugin-jobs/claim", "/api/plugin-jobs/status"),
-    "POST": ("/api/fonts/upload", "/api/fonts/delete", "/api/opds",
+    "POST": ("/api/opds",
              "/api/opds/delete", "/api/wifi", "/api/wifi/delete", "/api/relay",
              "/api/crypto", "/api/fetch", "/api/book-key", "/api/plugin-fs",
              "/api/plugin-jobs", "/api/plugin-jobs/complete"),
 }
+
+
+FONT_ROOTS = (".fonts", "fonts")
+FONT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def seen_families(root: pathlib.Path) -> List[str]:
+    names = set()
+    for base in FONT_ROOTS:
+        if (root / base).is_dir():
+            names.update(n.lower() for n in os.listdir(root / base) if (root / base / n).is_dir())
+    return sorted(names)
 
 
 def default_settings() -> List[Dict[str, Any]]:
@@ -422,6 +434,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "/api/files": self._api_files,
                 "/download": self._download,
                 "/api/settings": self._settings_get,
+                "/api/fonts": self._fonts_get,
             }
             if route in table:
                 table[route]()
@@ -437,6 +450,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "/move": self._move,
                 "/delete": self._delete,
                 "/api/settings": self._settings_post,
+                "/api/fonts/upload": self._fonts_upload,
+                "/api/fonts/delete": self._fonts_delete,
             }
             if route in table:
                 table[route]()
@@ -816,12 +831,102 @@ class _Handler(BaseHTTPRequestHandler):
             return "deletion failed"
         return None
 
+    # ---- /api/fonts --------------------------------------------------------
+    def _font_dirs(self, family: str) -> List[pathlib.Path]:
+        return [self.device.root / root / family for root in FONT_ROOTS
+                if (self.device.root / root / family).is_dir()]
+
+    def _fonts_get(self) -> None:
+        dev = self.device
+        families: List[Dict[str, Any]] = []
+        seen = set()
+        for root in FONT_ROOTS:
+            base = dev.root / root
+            if not base.is_dir():
+                continue
+            for name in sorted(os.listdir(base)):
+                folder = base / name
+                if not folder.is_dir() or name.lower() in seen:
+                    continue
+                files = [f for f in sorted(os.listdir(folder))
+                         if f.lower().endswith((".cpfont", ".ttf", ".otf"))]
+                if not files:
+                    continue
+                seen.add(name.lower())
+                sizes = sorted({int(m.group(1)) for m in
+                                (re.search(r"_(\d+)\.cpfont$", f) for f in files) if m})
+                families.append({
+                    "name": name, "sizes": sizes or [0],
+                    "files": [{"name": f, "size": (folder / f).stat().st_size} for f in files]})
+        body = {"maxFamilies": dev.max_font_families, "vectorFonts": dev.vector_fonts,
+                "families": families}
+        self._send_chunked(200, json.dumps(body, separators=(",", ":")).encode("utf-8"),
+                           "application/json")
+
+    def _fonts_upload(self) -> None:
+        dev = self.device
+        body = self._read_body(upload=True)
+        if body is None:
+            return
+        ctype = self.headers.get("Content-Type", "")
+        fields: Dict[str, str] = {}
+        files: List[Tuple[str, str, bytes]] = []
+        if ctype.lower().startswith("multipart/form-data"):
+            fields, files = parse_multipart(ctype, body)
+            if body.find(b'name="family"') > body.find(b'name="file"') >= 0:
+                dev.protocol_violations.append("font upload: the family field must come before the file")
+        bad = lambda: self._send(400, '{"error":"Invalid font file"}', "application/json")  # noqa: E731
+        if len(files) != 1:
+            bad()
+            return
+        _field, filename, data = files[0]
+        family = fields.get("family", "")
+        filename = filename.replace(" ", "_")
+        stem, _, ext = filename.rpartition(".")
+        ext = ext.lower()
+        vector = dev.vector_fonts and ext in ("ttf", "otf")
+        if not FONT_NAME_RE.match(family) or not FONT_NAME_RE.match(stem) \
+                or not (ext == "cpfont" or vector):
+            bad()
+            return
+        if len(seen_families(dev.root)) >= dev.max_font_families and not self._font_dirs(family):
+            bad()
+            return
+        magic_ok = (data[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"true") if vector
+                    else data[:8] == b"CPFONT\0\0")
+        if not magic_ok or dev._disk_full:
+            bad()
+            return
+        existing = self._font_dirs(family)
+        folder = existing[0] if existing else dev.root / FONT_ROOTS[0] / family
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / filename).write_bytes(data)       # replaces without asking, like the device
+        self._send(200, '{"ok":true}', "application/json")
+
+    def _fonts_delete(self) -> None:
+        body = self._read_body() or b""
+        try:
+            family = json.loads(body.decode("utf-8")).get("family")
+        except (ValueError, AttributeError):
+            family = None
+        if not isinstance(family, str):
+            self._send(400, '{"error":"Invalid request"}', "application/json")
+            return
+        if not FONT_NAME_RE.match(family):
+            self._send(500, '{"error":"Delete failed"}', "application/json")
+            return
+        for folder in self._font_dirs(family):
+            shutil.rmtree(folder)
+        self._send(200, '{"ok":true}', "application/json")      # also when it was not installed
+
     # ---- /api/settings ----------------------------------------------------
     def _settings_get(self) -> None:
         dev = self.device
         query = self._query()
         wanted = None
-        if "keys" in query:
+        # Firmware before 2.1.0 ignores ?keys= and sends every setting.
+        old = tuple(int(n) for n in re.findall(r"\d+", dev.version)[:3]) < (2, 1, 0)
+        if "keys" in query and not old:
             wanted = set(query["keys"].split(","))
         out = []
         for setting in dev.settings:
@@ -1160,6 +1265,9 @@ class MockDevice:
                     setting["value"] = 1
         self._force_show_hidden = show_hidden
         self.secrets: Dict[str, str] = {}
+        #: font API: whether .ttf/.otf uploads are taken, and the family limit
+        self.vector_fonts = False
+        self.max_font_families = 128
         self.enable_udp = enable_udp
         self.port = 0
         self.udp_port = 0

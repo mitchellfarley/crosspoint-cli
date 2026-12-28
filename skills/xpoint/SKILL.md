@@ -1,14 +1,16 @@
 ---
 name: xpoint
-description: Operate an e-reader running CrossPoint Reader firmware (for example an Xteink X4) over Wi-Fi with the `xpoint` command. Use when the user asks to put a book, document, note or web page on their CrossPoint reader, to list, download, move, rename or delete files on it, to back it up, to change its settings, or to stage a firmware update.
+description: Operate an e-reader running CrossPoint Reader firmware (for example an Xteink X4) over Wi-Fi with the `xpoint` command. Use when the user asks to put a book, document, note or web page on their CrossPoint reader, to list, download, move, rename or delete files on it, to back it up, to change its settings, to add or remove fonts or sleep screen images, or to stage a firmware update.
 ---
 
 # xpoint: operate a CrossPoint reader
 
 `xpoint` is a small, unofficial command-line client for the web server that
 CrossPoint Reader firmware runs on its File Transfer screen. It was written
-from the firmware source at tag 2.1.0 and tested against a simulated reader
-only; it has not been verified on real hardware. Say so once if the user is
+from the firmware source at tag 2.1.0. Its automated tests use a simulated
+reader, and every command has been run by hand on one physical Xteink X4
+over Wi-Fi, with firmware 2.0.0 and again with 2.1.0. The reader's hotspot
+and other models have not been checked on hardware. Say so once if the user is
 about to rely on it, and use `--dry-run` before the first real change.
 
 ## Preconditions
@@ -77,6 +79,12 @@ xpoint mkdir --json [-p] [--dry-run] PATH...
 xpoint settings list --json             # every setting, with type and allowed values
 xpoint settings get --json [KEY...]
 xpoint settings set --json [--dry-run] KEY=VALUE...
+xpoint fonts list --json                # installed font families; vector_fonts says what the reader takes
+xpoint fonts add --json [--family NAME] [--overwrite | --skip-existing] [--dry-run] SRC...
+xpoint fonts rm --json [--yes] [--dry-run] FAMILY...
+xpoint sleep list --json                # sleep screen images, and whether the reader shows them
+xpoint sleep add --json [--overwrite | --skip-existing] [--dry-run] IMAGE.bmp...
+xpoint sleep rm --json [--yes] [--dry-run] NAME...
 ```
 
 - `send --to` defaults to `/` and is created if missing. A folder is sent as
@@ -92,6 +100,22 @@ xpoint settings set --json [--dry-run] KEY=VALUE...
 - `settings set`: toggles take `on`/`off`; choices take the option label or
   its index from 0; numbers must be within `min`..`max`. Run
   `settings list` first: keys differ between readers.
+- `fonts add`: a folder is one family, named after the folder; a file named
+  `Family_SIZE.cpfont` goes to that family; otherwise pass `--family`.
+  Family and file names take only letters, digits, `-` and `_`. Readers
+  whose `fonts list` says `"vector_fonts": false` (the X3 and X4) take only
+  `.cpfont` files. `xpoint` does not convert fonts.
+- Installing a font does not select it: `settings set fontFamily=NAME`.
+  `fonts rm` deletes a whole family; do not remove the one `fontFamily`
+  names without telling the user.
+- `sleep add` takes uncompressed `.bmp` files only (1, 2, 4, 8, 24 or 32
+  bits per pixel) and puts them in `/sleep`. They are shown only when the
+  `sleepScreen` setting is `Custom` or `Cover + Custom`; `sleep list`
+  reports it as `sleep_screen` and `shown`. Ask before changing that
+  setting. A file `/sleep.bmp` in the top folder overrides the folder
+  (`single_image`).
+- `sleep rm` takes the name `sleep list` shows. Pictures in the hidden
+  `/.sleep` folder are never changed.
 
 ## Output
 
@@ -108,6 +132,8 @@ Success: `{"ok": true, "command": "...", ...}` with these fields:
 | `mv` | `dry_run`, `source`, `destination`, `method` |
 | `mkdir` | `dry_run`, `created`, `existing`, `failed` |
 | `settings` | `action`, `settings`: list of `{key, name, category, type, value, options, min, max, step, has_password}`; `set` adds `changed`: `{key, old, new}` and `dry_run` |
+| `fonts` | `action`; `list`: `families`: list of `{name, sizes, size, files}`, `max_families`, `vector_fonts`; `add`: `dry_run`, `sent`: `{local, family, name, size}`, `skipped`: `{local, reason}`, `failed`, `bytes`; `rm`: `dry_run`, `deleted`: list of family names, `failed` |
+| `sleep` | `action`, `folder`; `list`: `images`: list of `{name, path, size, is_dir, is_epub}`, `sleep_screen`, `single_image`, `shown`; `add`: `dry_run`, `sent`: `{local, remote, size, width, height}`, `skipped`, `failed`, `bytes`, `sleep_screen`, `single_image`; `rm`: `dry_run`, `deleted`: list of paths, `failed` |
 
 Failure:
 
@@ -182,6 +208,14 @@ xpoint settings list --json > "$B/settings.json"
 
 Hidden files and saved passwords are not included.
 
+**Install an official font:** the firmware project publishes ready-made
+`.cpfont` families at
+<https://github.com/crosspoint-reader/crosspoint-fonts/releases/download/sd-fonts-m1-b4/>
+(`fonts.json` lists each family's files with `size` and `crc32`). Download
+the family's files into a folder named after it, check size and CRC-32,
+`xpoint fonts add --json ./Literata`, then, if the user wants it as the
+reading font, `xpoint settings set --json fontFamily=Literata`.
+
 **Stage a firmware update (only when the user asks):** nothing can install
 firmware over the network. Download `crosspoint-<version>-<board>.bin` from
 <https://github.com/crosspoint-reader/crosspoint-reader/releases> only
@@ -199,7 +233,8 @@ finish on the reader: Settings → System → SD Card Firmware Update → choose
   setting is on, and cannot be downloaded or changed.
 - Downloads cannot resume. A full card is only discovered when a write
   fails.
-- Wi-Fi networks, OPDS servers, fonts and plugins cannot be managed.
+- No font conversion and no image conversion.
+- Wi-Fi networks, OPDS servers and plugins cannot be managed.
 
 Project and full reference: <https://github.com/mitchellfarley/crosspoint-cli>
 (`AGENTS.md`, `docs/recipes.md`).

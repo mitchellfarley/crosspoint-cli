@@ -30,7 +30,7 @@ ERROR_CODES = {
     "transfer_failed": 5, "outcome_unknown": 5, "partial_failure": 6, "internal_error": 1, "interrupted": 130,
 }
 
-COMMANDS = ("find", "info", "ls", "send", "pull", "rm", "mv", "mkdir", "settings")
+COMMANDS = ("find", "info", "ls", "send", "pull", "rm", "mv", "mkdir", "settings", "fonts", "sleep")
 
 
 class CliCase(support.MockCase):
@@ -216,7 +216,7 @@ class Info(CliCase):
         result = self.cli("ls", "/")
         self.assertEqual(result.code, 0, result)
         self.assertIn("a.txt", result.out)
-        self.assertIn("1.9.3", result.err, "expected a warning about firmware older than 2.1.0")
+        self.assertIn("1.9.3", result.err, "expected a warning about firmware older than 2.0.0")
         self.assertEqual(self.count("GET", "/api/status"), 1)
         quiet = self.cli("ls", "/", "--quiet")
         self.assertEqual(quiet.code, 0)
