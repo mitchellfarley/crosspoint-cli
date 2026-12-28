@@ -103,8 +103,9 @@ unrelated, so do not `pip install xpoint`.
 
 Agents decide for themselves which commands they may run without asking you.
 A sensible setup allows the read-only commands (`find`, `info`, `ls`,
-`settings list`, `settings get`) freely and has the agent check with you
-before `rm --yes`, `--overwrite` and `settings set`.
+`settings list`, `settings get`, `fonts list`, `sleep list`) freely and has
+the agent check with you before anything with `--yes` or `--overwrite`, and
+before `settings set`.
 
 ## Use it yourself
 
@@ -127,6 +128,22 @@ sent  Moby Dick.epub -> /Books/Moby Dick.epub (1.2 MB)
 $ xpoint rm /Books/Frankenstein.epub
 error: Refusing to delete 1 item without --yes.
 hint: Re-run with --yes, or use --dry-run to see what would be deleted.
+
+$ xpoint fonts add ./Literata
+added  ./Literata/Literata_12.cpfont -> font family Literata (390.6 KB)
+added  ./Literata/Literata_14.cpfont -> font family Literata (390.6 KB)
+2 added, 0 skipped, 0 failed (781.3 KB).
+Choose the font on the reader, or with: xpoint settings set fontFamily=NAME
+
+$ xpoint fonts list
+Literata  12, 14 pt  (2 files, 781.3 KB)
+
+$ xpoint sleep add beach.bmp
+added  beach.bmp -> /sleep/beach.bmp (46.9 KB, 480 x 800)
+1 added, 0 skipped, 0 failed (46.9 KB).
+
+$ xpoint sleep list
+   46.9 KB  /sleep/beach.bmp
 ```
 
 (Sample output captured from the real command talking to the simulated
