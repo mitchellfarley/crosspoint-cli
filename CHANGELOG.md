@@ -9,7 +9,11 @@ change between minor versions.
 
 ## [Unreleased]
 
-Everything below is planned for the first release, 0.1.0. It was written from
+Nothing yet.
+
+## [0.1.0] - 2026-12-28
+
+The first release. It was written from
 the [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
 firmware source at tag 2.1.0. The automated tests use a simulated device. On
 2026-12-28 every command was run by hand against a physical Xteink X4 over
@@ -92,4 +96,5 @@ tool small; none of them was ever released.
 - Firmware cannot be installed remotely.
 - Wi-Fi, OPDS and plugin management are not covered.
 
-[Unreleased]: https://github.com/mitchellfarley/crosspoint-cli/commits/main
+[Unreleased]: https://github.com/mitchellfarley/crosspoint-cli/compare/v0.1.0...main
+[0.1.0]: https://github.com/mitchellfarley/crosspoint-cli/releases/tag/v0.1.0
