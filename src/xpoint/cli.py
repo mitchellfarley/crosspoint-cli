@@ -25,13 +25,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 from . import __version__
 from . import config as _config
 from . import discovery as _discovery
-from .client import (FAT_FORBIDDEN_CHARS, MIN_TESTED_VERSION, DeviceClient,
-                     DeviceStatus, RemoteEntry, Setting, is_protected_name, is_protected_path, join_remote,
+from .client import (FAT_FORBIDDEN_CHARS, FONT_FILE_TYPES, MIN_TESTED_VERSION, SLEEP_DIR, SLEEP_DIRS,
+                     SLEEP_ROOT_FILE, DeviceClient, DeviceStatus, FontFamily, RemoteEntry, Setting,
+                     bmp_problem, bmp_size, font_family_problem, font_file_problem,
+                     is_protected_name, is_protected_path, join_remote,
                      normalize_remote_path, split_remote, validate_name)
 from .errors import (AlreadyExistsError, DeviceError, DeviceNotFoundError,
                      DeviceUnreachableError, DirectoryNotEmptyError, InvalidPathError, LocalPathError,
-                     NotFoundError, OutcomeUnknownError, PartialFailureError, ProtectedPathError, UsageError,
-                     XPointError)
+                     NotFoundError, OutcomeUnknownError, PartialFailureError, ProtectedPathError,
+                     TransferError, UsageError, XPointError)
 
 _HIDDEN_HINT = ("It probably contains hidden files: the reader hides names starting with '.' "
                 "unless its \"Show Hidden Files\" setting is on.")
@@ -1350,6 +1352,497 @@ def _settings_set(ctx: _Context) -> None:
 
 # --------------------------------------------------------------------------- parser
 
+# --------------------------------------------------------------------------- fonts
+
+_FONT_SIZE_RE = re.compile(r"^(.+)_\d+$")
+_ONE_FAMILY_HINT = "Send one family per command, or leave --family out and name the files Family_SIZE.cpfont."
+
+
+def _read_head(path: str, count: int = 64) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(count)
+    except OSError as exc:
+        raise LocalPathError("Cannot read %s: %s" % (path, exc.strerror or exc))
+
+
+def _family_of(name: str) -> Optional[str]:
+    """Literata_12.cpfont -> Literata; None when the name does not say."""
+    stem = name.rsplit(".", 1)[0].replace(" ", "_")
+    match = _FONT_SIZE_RE.match(stem)
+    return match.group(1) if match else None
+
+
+def _sizes_text(family: FontFamily) -> str:
+    if not family.sizes:
+        return "no sizes"
+    if family.sizes == (0,):
+        return "any size"
+    return ", ".join(str(size) for size in family.sizes) + " pt"
+
+
+def _cmd_fonts(ctx: _Context) -> None:
+    action = ctx.args.fonts_action
+    ctx.result["action"] = action
+    if action == "add":
+        _fonts_add(ctx)
+    elif action == "rm":
+        _fonts_rm(ctx)
+    else:
+        fonts = ctx.connect().list_fonts()
+        ctx.result.update(families=[f.to_dict() for f in fonts.families],
+                          max_families=fonts.max_families, vector_fonts=fonts.vector_fonts)
+        width = max([len(f.name) for f in fonts.families] or [0])
+        for family in sorted(fonts.families, key=lambda f: f.name.lower()):
+            ctx.out("%-*s  %s  (%s, %s)" % (width, family.name, _sizes_text(family),
+                                            _plural(len(family.files), "file"),
+                                            _human_size(family.total_size)))
+        if not fonts.families:
+            ctx.info("No fonts are installed on the SD card; the reader has only its built-in ones.")
+
+
+def _fonts_add(ctx: _Context) -> None:
+    args = ctx.args
+    dry = bool(args.dry_run)
+    sent: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    ctx.result.update(dry_run=dry, sent=sent, skipped=skipped, failed=failed, bytes=0)
+    failures: List[XPointError] = []
+
+    def _fail(local: str, exc: XPointError, message: Optional[str] = None) -> None:
+        failures.append(exc)
+        failed.append(_failure_item(exc, message, local=local))
+
+    if args.family is not None:
+        problem = font_family_problem(args.family)
+        if problem:
+            raise UsageError(problem[0].upper() + problem[1:] + ".")
+
+    # (local path, family, name on the reader, size)
+    jobs: List[Tuple[str, str, str, int]] = []
+
+    def _add_file(local: str, family: Optional[str]) -> None:
+        name = os.path.basename(os.path.abspath(local)).replace(" ", "_")
+        family = args.family or family or _family_of(name)
+        if family is None:
+            raise UsageError("Cannot tell which font family %s belongs to." % local,
+                             hint="Pass --family NAME, or name the file Family_SIZE.cpfont.")
+        problem = font_family_problem(family)
+        if problem:
+            raise UsageError("Not sent: %s (%s)." % (local, problem),
+                             hint="Pass --family NAME with a name the reader accepts.")
+        try:
+            size = os.path.getsize(local)
+        except OSError as exc:
+            raise LocalPathError("Cannot read %s: %s" % (local, exc.strerror or exc))
+        jobs.append((local, family, name, size))
+
+    for source in args.sources:
+        try:
+            if os.path.isdir(source):
+                folder = os.path.basename(os.path.abspath(source))
+                names = sorted(n for n in os.listdir(source)
+                               if n.lower().endswith(FONT_FILE_TYPES)
+                               and os.path.isfile(os.path.join(source, n)))
+                if not names:
+                    raise LocalPathError("%s holds no .cpfont, .ttf or .otf files." % source)
+                for name in names:
+                    _add_file(os.path.join(source, name), folder)
+            elif os.path.isfile(source):
+                _add_file(source, None)
+            elif not os.path.exists(source):
+                raise LocalPathError("%s does not exist on this computer." % source)
+            else:
+                raise LocalPathError("%s is not a regular file or folder." % source)
+        except XPointError as exc:
+            _fail(source, exc)
+
+    if jobs:
+        client = ctx.connect()
+        fonts = client.list_fonts()
+        installed = {f.name.casefold(): f for f in fonts.families}
+        new_families: Set[str] = set()
+        clash = _colliding(["%s/%s" % (family, name) for _, family, name, _ in jobs])
+        word = "would add" if dry else "added"
+        stopped: Optional[XPointError] = None
+        done: List[Tuple[str, str, str, int]] = []
+        for index, (local, family, name, size) in enumerate(jobs):
+            if stopped is not None:
+                _fail(local, stopped, _not_attempted(stopped))
+                continue
+            progress = None
+            try:
+                if index in clash:
+                    raise UsageError("Not sent: %s and another file of this command would both "
+                                     "become %s in the family %s." % (local, name, family))
+                problem = font_file_problem(name, _read_head(local),
+                                            vector_fonts=fonts.vector_fonts)
+                if problem:
+                    raise UsageError("Not sent: %s (%s)." % (local, problem),
+                                     hint="The reader's own font files come from "
+                                          "https://github.com/crosspoint-reader/crosspoint-fonts.")
+                have = installed.get(family.casefold())
+                if have is not None:
+                    family = have.name
+                    if any(f.name.casefold() == name.casefold() for f in have.files):
+                        if args.skip_existing:
+                            skipped.append({"local": local, "reason": "already on the reader"})
+                            ctx.out("skipped  %s (already on the reader)" % local)
+                            continue
+                        if not args.overwrite:
+                            raise AlreadyExistsError(
+                                "%s is already in the font family %s on the reader. Use "
+                                "--overwrite to replace it or --skip-existing to leave it."
+                                % (name, family))
+                elif family.casefold() not in new_families:
+                    limit = fonts.max_families
+                    if limit is not None and len(installed) + len(new_families) >= limit:
+                        raise DeviceError("The reader already holds %d font families, the most "
+                                          "it takes; remove one first." % limit,
+                                          hint="See them with xpoint fonts list.")
+                    new_families.add(family.casefold())
+                if not dry:
+                    progress = ctx.progress(name)
+                    name = client.upload_font(local, family, name=name, progress=progress)
+                    done.append((local, family, name, size))
+                    if progress is not None:
+                        progress.finish()
+                sent.append({"local": local, "family": family, "name": name, "size": size})
+                ctx.result["bytes"] += size
+                ctx.out("%s  %s -> font family %s (%s)" % (word, local, family, _human_size(size)))
+            except XPointError as exc:
+                if progress is not None:
+                    progress.finish()
+                _fail(local, exc)
+                if isinstance(exc, _STOPS_BATCH):
+                    stopped = exc
+        if done and stopped is None:
+            # The reader answers "ok" before anyone can see the file; look for it.
+            after = client.list_fonts()
+            for local, family, name, size in done:
+                have = after.find(family)
+                on_reader = {f.name.casefold(): f.size for f in have.files} if have else {}
+                if on_reader.get(name.casefold()) != size:
+                    sent[:] = [item for item in sent if item["local"] != local]
+                    ctx.result["bytes"] -= size
+                    _fail(local, TransferError(
+                        "The font file %s could not be confirmed: the reader does not list it "
+                        "with %d bytes in the family %s afterwards." % (name, size, family)))
+            ctx.result["families"] = [f.to_dict() for f in after.families]
+    total = _human_size(ctx.result["bytes"])
+    if dry:
+        ctx.info("Dry run, nothing was sent: %d to add, %d skipped, %d failed (%s)."
+                 % (len(sent), len(skipped), len(failed), total))
+    else:
+        ctx.info("%d added, %d skipped, %d failed (%s)."
+                 % (len(sent), len(skipped), len(failed), total))
+        if sent:
+            ctx.info("Choose the font on the reader, or with: xpoint settings set fontFamily=NAME")
+    _finish_multi(ctx, failures, len(sent) + len(skipped))
+
+
+def _fonts_rm(ctx: _Context) -> None:
+    args = ctx.args
+    dry = bool(args.dry_run)
+    deleted: List[str] = []
+    failed: List[Dict[str, Any]] = []
+    ctx.result.update(dry_run=dry, deleted=deleted, failed=failed)
+    failures: List[XPointError] = []
+    for name in args.families:
+        problem = font_family_problem(name)
+        if problem:
+            raise UsageError(problem[0].upper() + problem[1:] + ".")
+    if not dry and not args.yes:
+        raise UsageError(
+            "Refusing to delete %s without --yes." % _plural(len(args.families), "font family",
+                                                             "font families"),
+            code="confirmation_required",
+            hint="Re-run with --yes, or use --dry-run to see what would be deleted.")
+    client = ctx.connect()
+    fonts = client.list_fonts()
+    word = "would delete" if dry else "deleted"
+    seen: Set[str] = set()
+    stopped: Optional[XPointError] = None
+    for name in args.families:
+        if name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        try:
+            if stopped is not None:
+                raise stopped
+            family = fonts.find(name)
+            if family is None:
+                raise NotFoundError("There is no font family called %s on the reader." % name,
+                                    hint="See the installed ones with xpoint fonts list.")
+            if not dry:
+                client.delete_font_family(family.name)
+            deleted.append(family.name)
+            ctx.out("%s  font family %s (%s, %s)" % (word, family.name,
+                                                    _plural(len(family.files), "file"),
+                                                    _human_size(family.total_size)))
+        except XPointError as exc:
+            failures.append(exc)
+            failed.append(_failure_item(
+                exc, _not_attempted(exc) if exc is stopped and len(failures) > 1 else None,
+                family=name))
+            if isinstance(exc, _STOPS_BATCH):
+                stopped = exc
+    if deleted and not dry and stopped is None:
+        left = client.list_fonts()
+        for name in list(deleted):
+            if left.find(name) is not None:
+                deleted.remove(name)
+                exc = DeviceError("The reader said it deleted the font family %s, but still "
+                                  "lists it." % name)
+                failures.append(exc)
+                failed.append(_failure_item(exc, family=name))
+    if dry:
+        ctx.info("Dry run, nothing was deleted.")
+    _finish_multi(ctx, failures, len(deleted))
+
+
+# --------------------------------------------------------------------------- sleep images
+
+_SLEEP_ON = ("Custom", "Cover + Custom")
+_SLEEP_ON_HINT = 'xpoint settings set "sleepScreen=Custom"'
+
+
+def _sleep_setting(client: DeviceClient) -> Optional[str]:
+    """The reader's Sleep Screen choice as its label, or None if it does not say."""
+    try:
+        found = client.get_settings(["sleepScreen"])
+    except DeviceUnreachableError:
+        raise
+    except XPointError:
+        return None
+    return found[0].display_value() if found else None
+
+
+def _sleep_images(client: DeviceClient) -> Tuple[List[RemoteEntry], bool, bool]:
+    """(images in both sleep folders, /sleep exists, /sleep.bmp exists)."""
+    root = {entry.name.casefold(): entry for entry in client.list_dir("/")}
+    images: List[RemoteEntry] = []
+    for folder in SLEEP_DIRS:
+        name = folder[1:]
+        # A hidden folder is only in the root listing when the reader shows
+        # hidden files, so ask for it directly; a missing one lists as empty.
+        if name.casefold() not in root and not is_protected_name(name):
+            continue
+        try:
+            entries = client.list_dir(folder, check_exists=False)
+        except DeviceUnreachableError:
+            raise
+        except XPointError:
+            continue
+        images.extend(e for e in entries
+                      if not e.is_dir and e.name.lower().endswith(".bmp")
+                      and not e.name.startswith("."))
+    folder_entry = root.get(SLEEP_DIR[1:].casefold())
+    single = root.get(SLEEP_ROOT_FILE[1:].casefold())
+    return (images, folder_entry is not None and folder_entry.is_dir,
+            single is not None and not single.is_dir)
+
+
+def _sleep_notes(ctx: _Context, setting: Optional[str], single: bool, count: int) -> None:
+    if single:
+        ctx.warn("%s is on the reader. The reader shows that one image and ignores the sleep "
+                 "folders until it is removed (xpoint rm --yes %s)."
+                 % (SLEEP_ROOT_FILE, SLEEP_ROOT_FILE))
+    if setting is not None and setting not in _SLEEP_ON and (count or single):
+        ctx.info("The reader's Sleep Screen setting is \"%s\", so these images are not shown. "
+                 "Turn them on with: %s" % (setting, _SLEEP_ON_HINT))
+
+
+def _cmd_sleep(ctx: _Context) -> None:
+    action = ctx.args.sleep_action
+    ctx.result["action"] = action
+    if action == "add":
+        _sleep_add(ctx)
+    elif action == "rm":
+        _sleep_rm(ctx)
+    else:
+        client = ctx.connect()
+        images, _exists, single = _sleep_images(client)
+        setting = _sleep_setting(client)
+        ctx.result.update(folder=SLEEP_DIR, images=[e.to_dict() for e in images],
+                          sleep_screen=setting, single_image=SLEEP_ROOT_FILE if single else None,
+                          shown=bool(setting in _SLEEP_ON and (images or single)))
+        for entry in sorted(images, key=lambda e: e.path.lower()):
+            ctx.out("%10s  %s" % (_human_size(entry.size), entry.path))
+        if not images:
+            ctx.info("There are no sleep images in %s on the reader." % SLEEP_DIR)
+        _sleep_notes(ctx, setting, single, len(images))
+
+
+def _sleep_add(ctx: _Context) -> None:
+    args = ctx.args
+    dry = bool(args.dry_run)
+    sent: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    ctx.result.update(dry_run=dry, folder=SLEEP_DIR, sent=sent, skipped=skipped, failed=failed,
+                      bytes=0)
+    failures: List[XPointError] = []
+
+    def _fail(local: str, exc: XPointError, message: Optional[str] = None) -> None:
+        failures.append(exc)
+        failed.append(_failure_item(exc, message, local=local))
+
+    jobs: List[Tuple[str, str, int, Optional[Tuple[int, int]]]] = []
+    for source in args.images:
+        try:
+            if not os.path.exists(source):
+                raise LocalPathError("%s does not exist on this computer." % source)
+            if not os.path.isfile(source):
+                raise LocalPathError("%s is not a regular file." % source)
+            name = os.path.basename(os.path.abspath(source))
+            if not name.lower().endswith(".bmp"):
+                raise UsageError("Not sent: %s (the reader's sleep folder only takes .bmp "
+                                 "images)." % source,
+                                 hint="Convert the picture to an uncompressed .bmp first.")
+            problem = _name_problem(name)
+            if problem:
+                raise InvalidPathError("Not sent: %s (%s)." % (source, problem))
+            head = _read_head(source)
+            problem = bmp_problem(head)
+            if problem:
+                raise UsageError("Not sent: %s (%s)." % (source, problem),
+                                 hint="Convert the picture to an uncompressed .bmp first.")
+            jobs.append((source, name, os.path.getsize(source), bmp_size(head)))
+        except OSError as exc:
+            _fail(source, LocalPathError("Cannot read %s: %s" % (source, exc.strerror or exc)))
+        except XPointError as exc:
+            _fail(source, exc)
+
+    setting: Optional[str] = None
+    single = False
+    if jobs:
+        client = ctx.connect()
+        images, exists, single = _sleep_images(client)
+        setting = _sleep_setting(client)
+        have = {e.name.casefold(): e for e in images if e.path.lower().startswith(SLEEP_DIR + "/")}
+        clash = _colliding([name for _, name, _, _ in jobs])
+        word = "would add" if dry else "added"
+        stopped: Optional[XPointError] = None
+        for index, (local, name, size, pixels) in enumerate(jobs):
+            target = join_remote(SLEEP_DIR, name)
+            if stopped is not None:
+                _fail(local, stopped, _not_attempted(stopped))
+                continue
+            progress = None
+            try:
+                if index in clash:
+                    raise UsageError("Not sent: %s and another image of this command have the "
+                                     "same name on the reader." % local, hint=_COLLISION_HINT)
+                existing = have.get(name.casefold())
+                if existing is not None:
+                    target = existing.path
+                    if args.skip_existing:
+                        skipped.append({"local": local, "remote": target,
+                                        "reason": "already on the reader"})
+                        ctx.out("skipped  %s (already on the reader)" % local)
+                        continue
+                    if not args.overwrite:
+                        raise AlreadyExistsError(
+                            "%s is already on the reader. Use --overwrite to replace it or "
+                            "--skip-existing to leave it." % target)
+                if not dry:
+                    if not exists:
+                        client.mkdir(SLEEP_DIR, exist_ok=True)
+                        exists = True
+                    progress = ctx.progress(name)
+                    entry = client.upload_file(
+                        local, SLEEP_DIR, name=existing.name if existing is not None else name,
+                        overwrite=bool(args.overwrite), progress=progress)
+                    target = entry.path
+                    if progress is not None:
+                        progress.finish()
+                item: Dict[str, Any] = {"local": local, "remote": target, "size": size}
+                if pixels is not None:
+                    item.update(width=pixels[0], height=pixels[1])
+                sent.append(item)
+                ctx.result["bytes"] += size
+                ctx.out("%s  %s -> %s (%s%s)" % (
+                    word, local, target, _human_size(size),
+                    ", %d x %d" % pixels if pixels is not None else ""))
+            except XPointError as exc:
+                if progress is not None:
+                    progress.finish()
+                _fail(local, exc)
+                if isinstance(exc, _STOPS_BATCH):
+                    stopped = exc
+        ctx.result.update(sleep_screen=setting, single_image=SLEEP_ROOT_FILE if single else None)
+    total = _human_size(ctx.result["bytes"])
+    if dry:
+        ctx.info("Dry run, nothing was sent: %d to add, %d skipped, %d failed (%s)."
+                 % (len(sent), len(skipped), len(failed), total))
+    else:
+        ctx.info("%d added, %d skipped, %d failed (%s)."
+                 % (len(sent), len(skipped), len(failed), total))
+    if sent or skipped:
+        _sleep_notes(ctx, setting, single, 1)
+    _finish_multi(ctx, failures, len(sent) + len(skipped))
+
+
+def _sleep_rm(ctx: _Context) -> None:
+    args = ctx.args
+    dry = bool(args.dry_run)
+    deleted: List[str] = []
+    failed: List[Dict[str, Any]] = []
+    ctx.result.update(dry_run=dry, folder=SLEEP_DIR, deleted=deleted, failed=failed)
+    failures: List[XPointError] = []
+    names: List[str] = []
+    for raw in args.names:
+        name = raw[len(SLEEP_DIR) + 1:] if raw.lower().startswith(SLEEP_DIR + "/") else raw
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise UsageError("%r is not the name of a sleep image." % raw,
+                             hint="Give the file name as xpoint sleep list shows it, "
+                                  "for example beach.bmp.")
+        names.append(name)
+    if not dry and not args.yes:
+        raise UsageError(
+            "Refusing to delete %s without --yes." % _plural(len(names), "sleep image"),
+            code="confirmation_required",
+            hint="Re-run with --yes, or use --dry-run to see what would be deleted.")
+    client = ctx.connect()
+    images, _exists, _single = _sleep_images(client)
+    word = "would delete" if dry else "deleted"
+    seen: Set[str] = set()
+    stopped: Optional[XPointError] = None
+    for name in names:
+        if name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        try:
+            if stopped is not None:
+                raise stopped
+            entry = next((e for e in images if e.name.casefold() == name.casefold()
+                          and e.path.lower().startswith(SLEEP_DIR + "/")), None)
+            if entry is None:
+                if any(e.name.casefold() == name.casefold() for e in images):
+                    raise ProtectedPathError(
+                        "%s is in the reader's hidden sleep folder, which xpoint does not "
+                        "change." % name, hint="Remove it on the reader or from the SD card.")
+                raise NotFoundError("There is no sleep image called %s in %s on the reader."
+                                    % (name, SLEEP_DIR),
+                                    hint="See the images with xpoint sleep list.")
+            if not dry:
+                client.delete(entry.path)
+            deleted.append(entry.path)
+            ctx.out("%s  %s" % (word, entry.path))
+        except XPointError as exc:
+            failures.append(exc)
+            failed.append(_failure_item(
+                exc, _not_attempted(exc) if exc is stopped and len(failures) > 1 else None,
+                name=name))
+            if isinstance(exc, _STOPS_BATCH):
+                stopped = exc
+    if dry:
+        ctx.info("Dry run, nothing was deleted.")
+    _finish_multi(ctx, failures, len(deleted))
+
+
 def _positive_float(text: str) -> float:
     try:
         value = float(text)
@@ -1370,11 +1863,11 @@ def _port(text: str) -> int:
     return value
 
 
-_COMMANDS = ("find", "info", "ls", "send", "pull", "rm", "mv", "mkdir", "settings")
+_COMMANDS = ("find", "info", "ls", "send", "pull", "rm", "mv", "mkdir", "settings", "fonts",
+             "sleep")
 
 _HELP = """\
 usage: xpoint [global options] COMMAND [options]
-
 Operate a CrossPoint e-reader that is awake and on its File Transfer screen.
 
 commands:
@@ -1387,12 +1880,13 @@ commands:
   mv        rename or move
   mkdir     create folders
   settings  list, get or set reader settings
+  fonts     list, add or remove fonts (rm needs --yes)
+  sleep     list, add or remove sleep screen images (rm needs --yes)
 
 global options (before or after the command):
   --host HOST   reader address (else XPOINT_HOST, config file, then a search)
-  --port N, --timeout SECONDS
   --json        one JSON object on stdout, for results and for errors
-  -q, --quiet   no informational lines        -v, --verbose   log requests
+  --port N, --timeout SECONDS, -q/--quiet (no informational lines), -v/--verbose
   -h, --help    this help; 'xpoint COMMAND --help' for one command; --version
 
 Exit codes: 0 ok, 1 internal error, 2 usage, 3 reader not found/reachable,
@@ -1539,6 +2033,58 @@ def build_parser() -> argparse.ArgumentParser:
                "xpoint settings set sleepTimeoutMinutes=15")
     _dry(sub)
     sub.add_argument("assignments", nargs="+", metavar="KEY=VALUE", help="key and new value")
+
+    def _replace(sub: argparse.ArgumentParser) -> None:
+        group = sub.add_mutually_exclusive_group()
+        group.add_argument("--overwrite", action="store_true",
+                           help="replace files already on the reader")
+        group.add_argument("--skip-existing", action="store_true", dest="skip_existing",
+                           help="leave files already on the reader alone")
+        _dry(sub)
+
+    def _yes(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("-y", "--yes", action="store_true",
+                         help="really delete (required unless --dry-run)")
+        _dry(sub)
+
+    fonts = _add(subs, "fonts", _cmd_fonts,
+                 "Show, add or remove the extra fonts on the reader's SD card.",
+                 "xpoint fonts add ./Literata")
+    actions = fonts.add_subparsers(dest="fonts_action", metavar="ACTION", help="list, add or rm")
+    _add(actions, "list", _cmd_fonts, "Show the installed font families.",
+         "xpoint fonts list --json")
+    sub = _add(actions, "add", _cmd_fonts,
+               "Install font files. A folder is one family, named after the folder. A file "
+               "called Family_SIZE.cpfont goes to that family; otherwise pass --family. Most "
+               "readers take only .cpfont files.", "xpoint fonts add ./Literata")
+    sub.add_argument("--family", metavar="NAME",
+                     help="family for every file (letters, digits, - and _)")
+    _replace(sub)
+    sub.add_argument("sources", nargs="+", metavar="SRC",
+                     help="font file, or folder of font files, on this computer")
+    sub = _add(actions, "rm", _cmd_fonts,
+               "Delete whole font families from the reader. Nothing is deleted without --yes. "
+               "There is no undo and no prompt.", "xpoint fonts rm --yes Literata")
+    _yes(sub)
+    sub.add_argument("families", nargs="+", metavar="FAMILY", help="installed font family")
+
+    sleep = _add(subs, "sleep", _cmd_sleep,
+                 "Show, add or remove the pictures the reader shows while asleep (the %s "
+                 "folder)." % SLEEP_DIR, "xpoint sleep add beach.bmp")
+    actions = sleep.add_subparsers(dest="sleep_action", metavar="ACTION", help="list, add or rm")
+    _add(actions, "list", _cmd_sleep, "Show the sleep images and whether the reader uses them.",
+         "xpoint sleep list --json")
+    sub = _add(actions, "add", _cmd_sleep,
+               "Send .bmp pictures to the reader's sleep folder. The reader picks one at "
+               "random each time it sleeps, when its Sleep Screen setting is Custom.",
+               "xpoint sleep add beach.bmp")
+    _replace(sub)
+    sub.add_argument("images", nargs="+", metavar="IMAGE", help=".bmp picture on this computer")
+    sub = _add(actions, "rm", _cmd_sleep,
+               "Delete sleep images from the reader. Nothing is deleted without --yes. There "
+               "is no undo and no prompt.", "xpoint sleep rm --yes beach.bmp")
+    _yes(sub)
+    sub.add_argument("names", nargs="+", metavar="NAME", help="image name, as sleep list shows")
     return parser
 
 
@@ -1597,7 +2143,11 @@ def _fail(ctx: _Context, code: str, message: str, hint: str, exit_code: int) -> 
     return exit_code
 
 
-_CHANGING_COMMANDS = frozenset(["send", "pull", "rm", "mv", "mkdir", "settings"])
+_EXISTS_HINTS = {
+    "mv": "Choose another name, or remove the item that is in the way first.",
+    "mkdir": "Use -p to accept a folder that is already there, or choose another name.",
+}
+_CHANGING_COMMANDS = frozenset(["send", "pull", "rm", "mv", "mkdir", "settings", "fonts", "sleep"])
 
 
 def _silence_stdout() -> None:
@@ -1633,6 +2183,9 @@ def _run(arguments: List[str]) -> int:
             raise _ArgumentError("no command given", None)
         if args.command == "settings" and not args.settings_action:
             raise _ArgumentError("settings needs an action: list, get or set", "settings")
+        for group in ("fonts", "sleep"):
+            if args.command == group and not getattr(args, group + "_action"):
+                raise _ArgumentError("%s needs an action: list, add or rm" % group, group)
     except _ArgumentError as exc:
         # Parsing failed, so the options are unknown: look for the flags by hand.
         ctx = _Context(argparse.Namespace(
@@ -1650,7 +2203,11 @@ def _run(arguments: List[str]) -> int:
     except XPointError as exc:
         if ctx.verbose:
             _print_traceback()
-        return _fail(ctx, exc.code, str(exc), exc.hint, exc.exit_code)
+        hint = exc.hint
+        if exc.code == AlreadyExistsError.code and hint == AlreadyExistsError.hint:
+            # The class hint names send/pull flags that these commands do not have.
+            hint = _EXISTS_HINTS.get(ctx.command or "", hint)
+        return _fail(ctx, exc.code, str(exc), hint, exc.exit_code)
     except KeyboardInterrupt:
         return _fail(ctx, "interrupted", "Interrupted.",
                      "Interrupted; partial transfers were discarded.", 130)

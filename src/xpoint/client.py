@@ -71,7 +71,17 @@ __all__ = [
     "DeviceStatus",
     "RemoteEntry",
     "Setting",
+    "FontFile",
+    "FontFamily",
+    "FontList",
     "DeviceClient",
+    "FONT_FILE_TYPES",
+    "SLEEP_DIR",
+    "SLEEP_DIRS",
+    "SLEEP_ROOT_FILE",
+    "font_family_problem",
+    "font_file_problem",
+    "bmp_problem",
     "normalize_remote_path",
     "split_remote",
     "join_remote",
@@ -87,7 +97,11 @@ TRANSFER_TIMEOUT = 60.0         # per socket operation during upload/download
 CHANGE_TIMEOUT = 60.0           # least time allowed for a request that changes something
 SYSTEM_NAMES = ("System Volume Information", "XTCache")
 FAT_FORBIDDEN_CHARS = '\\/:*?"<>|'
-MIN_TESTED_VERSION = (2, 1, 0)
+MIN_TESTED_VERSION = (2, 0, 0)
+FONT_FILE_TYPES = (".cpfont", ".ttf", ".otf")
+SLEEP_DIR = "/sleep"                      # the sleep-image folder xpoint manages
+SLEEP_DIRS = ("/.sleep", "/sleep")        # both folders the reader picks images from
+SLEEP_ROOT_FILE = "/sleep.bmp"            # a single image here overrides both folders
 MAX_STATUS_BYTES = 1024 * 1024            # largest /api/status reply accepted
 MAX_REPLY_BYTES = 8 * 1024 * 1024         # largest listing/settings reply accepted
 MAX_TEXT_BYTES = 64 * 1024                # largest plain-text or error reply read
@@ -316,6 +330,54 @@ class Setting:
 # remote path helpers (pure, no I/O)
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class FontFile:
+    """One file of an installed font family."""
+
+    name: str
+    size: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"name": self.name, "size": self.size}
+
+
+@dataclass(frozen=True)
+class FontFamily:
+    """One font family installed on the SD card."""
+
+    name: str
+    sizes: Tuple[int, ...]          # point sizes; (0,) means "any size" (vector fonts)
+    files: Tuple[FontFile, ...]
+
+    @property
+    def total_size(self) -> int:
+        return sum(f.size for f in self.files)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"name": self.name, "sizes": list(self.sizes), "size": self.total_size,
+                "files": [f.to_dict() for f in self.files]}
+
+
+@dataclass(frozen=True)
+class FontList:
+    """The reply to ``GET /api/fonts``."""
+
+    families: Tuple[FontFamily, ...]
+    max_families: Optional[int]
+    vector_fonts: bool              # True when the reader also takes .ttf/.otf
+
+    def find(self, name: str) -> Optional[FontFamily]:
+        """Match a family name exactly, then case-insensitively (FAT)."""
+        for family in self.families:
+            if family.name == name:
+                return family
+        folded = name.casefold()
+        for family in self.families:
+            if family.name.casefold() == folded:
+                return family
+        return None
+
+
 def validate_name(name: str) -> None:
     """Check one path component; raise :class:`InvalidPathError` if the device
     (a FAT file system) could never store it."""
@@ -395,6 +457,83 @@ def is_protected_name(name: str) -> bool:
 def is_protected_path(path: str) -> bool:
     """True if any component of the path is protected."""
     return any(is_protected_name(part) for part in path.split("/") if part)
+
+
+_FONT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CPFONT_MAGIC = b"CPFONT\0\0"
+_VECTOR_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true")
+_BMP_DEPTHS = (1, 2, 4, 8, 24, 32)
+
+
+def font_family_problem(family: str) -> Optional[str]:
+    """Why the reader would refuse this font family name, or None if it is fine.
+
+    The firmware accepts only letters, digits, ``-`` and ``_``.
+    """
+    if not family:
+        return "a font family name cannot be empty"
+    if not _FONT_NAME_RE.match(family):
+        return ("the font family name {0!r} may only contain letters, digits, '-' and '_'"
+                .format(family))
+    if len(family) > 64:
+        return "the font family name {0!r} is longer than 64 characters".format(family)
+    return None
+
+
+def font_file_problem(name: str, head: bytes, *, vector_fonts: bool) -> Optional[str]:
+    """Why the reader would refuse this font file, or None if it is fine.
+
+    ``name`` is the name it will have on the reader and ``head`` the first
+    bytes of the file. Mirrors the firmware: the name is letters, digits,
+    ``-`` and ``_`` plus ``.cpfont`` (or ``.ttf``/``.otf`` on a reader that
+    reports ``vectorFonts``), and the file must start with the right marker.
+    """
+    stem, dot, ext = name.rpartition(".")
+    ext = (dot + ext).lower()
+    if ext not in FONT_FILE_TYPES or not stem:
+        return "it is not a .cpfont, .ttf or .otf file"
+    if not _FONT_NAME_RE.match(stem):
+        return "its name may only contain letters, digits, '-' and '_' before the extension"
+    if ext == ".cpfont":
+        if head[:8] != _CPFONT_MAGIC:
+            return "it does not start with the CPFONT marker, so it is not a CrossPoint font file"
+        return None
+    if not vector_fonts:
+        return ("this reader only takes .cpfont files (it has no extra memory for .ttf and "
+                ".otf fonts)")
+    if head[:4] not in _VECTOR_MAGICS:
+        return "it does not start like a TrueType or OpenType font"
+    return None
+
+
+def bmp_problem(head: bytes) -> Optional[str]:
+    """Why the reader could not show this file as a sleep image, or None.
+
+    ``head`` is the first 30 bytes or more. Mirrors the firmware's reader:
+    a ``BM`` file, uncompressed, with 1, 2, 4, 8, 24 or 32 bits per pixel
+    (32-bit files may also use bit masks).
+    """
+    if len(head) < 30 or head[:2] != b"BM":
+        return "it is not a BMP image (other formats must be converted to .bmp first)"
+    width = int.from_bytes(head[18:22], "little", signed=True)
+    height = int.from_bytes(head[22:26], "little", signed=True)
+    depth = int.from_bytes(head[28:30], "little")
+    compression = int.from_bytes(head[30:34], "little") if len(head) >= 34 else 0
+    if width <= 0 or height == 0:
+        return "its BMP header gives no usable width and height"
+    if depth not in _BMP_DEPTHS:
+        return "it has {0} bits per pixel; the reader reads 1, 2, 4, 8, 24 or 32".format(depth)
+    if not (compression == 0 or (depth == 32 and compression == 3)):
+        return "it is a compressed BMP; the reader only reads uncompressed ones"
+    return None
+
+
+def bmp_size(head: bytes) -> Optional[Tuple[int, int]]:
+    """(width, height) in pixels from a BMP header, or None if it is not one."""
+    if len(head) < 26 or head[:2] != b"BM":
+        return None
+    return (int.from_bytes(head[18:22], "little", signed=True),
+            abs(int.from_bytes(head[22:26], "little", signed=True)))
 
 
 def _child_path(parent: str, name: str) -> str:
@@ -1089,21 +1228,38 @@ class DeviceClient:
         return entry
 
     def _http_upload(self, fileobj: BinaryIO, size: int, folder: str, name: str, overwrite: bool,
-                     progress: Optional[ProgressCallback]) -> None:
-        """Multipart ``POST /upload`` with an exact Content-Length (API section 6.1)."""
-        target = _child_path(folder, name)
+                     progress: Optional[ProgressCallback], *,
+                     font_family: Optional[str] = None) -> bytes:
+        """Multipart ``POST /upload`` with an exact Content-Length (API section 6.1).
+
+        With ``font_family`` the same body goes to ``POST /api/fonts/upload``
+        instead, with the family as a form field ahead of the file, the way
+        the reader's own Fonts page sends it. Returns the reply body.
+        """
         boundary = "----xpoint" + secrets.token_hex(16)
+        lead = ""
+        if font_family is not None:
+            lead = ('--{0}\r\nContent-Disposition: form-data; name="family"\r\n\r\n{1}\r\n'
+                    .format(boundary, font_family))
         preamble = (
+            lead +
             "--{0}\r\n"
             'Content-Disposition: form-data; name="file"; filename="{1}"\r\n'
             "Content-Type: application/octet-stream\r\n"
             "\r\n"
         ).format(boundary, name).encode("utf-8")
         epilogue = "\r\n--{0}--\r\n".format(boundary).encode("ascii")
-        query = {"path": folder}
-        if overwrite:
-            query["overwrite"] = "1"
-        url = _build_url("/upload", query)
+        if font_family is not None:
+            target = "font file {0} (family {1})".format(name, font_family)
+            route = "/api/fonts/upload"
+            url = _build_url(route)
+        else:
+            target = _child_path(folder, name)
+            route = "/upload"
+            query = {"path": folder}
+            if overwrite:
+                query["overwrite"] = "1"
+            url = _build_url(route, query)
         conn = self._connect(self.transfer_timeout, time.monotonic() + self.transfer_timeout)
         sock = conn.xp_sock
         assert sock is not None
@@ -1159,14 +1315,15 @@ class DeviceClient:
         finally:
             conn.close()
         if status >= 400:
-            raise _error_for_response(status, _text(data), method="POST", path="/upload",
+            raise _error_for_response(status, _text(data), method="POST", path=route,
                                       action="upload {0}".format(target))
         if not 200 <= status < 300:
             raise DeviceError(
                 "Cannot upload {0}: the reader answered with unexpected status {1}.".format(target, status),
-                status=status, method="POST", path="/upload",
+                status=status, method="POST", path=route,
                 device_message=_text(data)[:_MAX_SAID] or None,
             )
+        return data
 
     # --- changes ---------------------------------------------------------------
 
@@ -1277,6 +1434,106 @@ class DeviceClient:
 
     # --- settings --------------------------------------------------------------
 
+    # --- fonts -----------------------------------------------------------------
+
+    def list_fonts(self) -> FontList:
+        """``GET /api/fonts``: the font families installed on the SD card."""
+        status, _, data = self._get("/api/fonts", timeout=LIST_TIMEOUT)
+        if status >= 400:
+            raise _error_for_response(status, _text(data), method="GET", path="/api/fonts",
+                                      action="list the fonts")
+        parsed = _parse_json(data)
+        rows = parsed.get("families") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            raise DeviceError(
+                "The reader's font list could not be understood.",
+                status=status, method="GET", path="/api/fonts",
+                device_message=_text(data)[:200] or None,
+            )
+        families = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                continue
+            sizes = tuple(n for n in (_opt_int(v) for v in row.get("sizes") or []
+                                      if not isinstance(v, bool)) if n is not None)
+            files = tuple(
+                FontFile(name=item["name"], size=max(0, _opt_int(item.get("size")) or 0))
+                for item in row.get("files") or []
+                if isinstance(item, dict) and isinstance(item.get("name"), str))
+            families.append(FontFamily(name=row["name"], sizes=sizes, files=files))
+        return FontList(families=tuple(families),
+                        max_families=_opt_int(parsed.get("maxFamilies")),
+                        vector_fonts=parsed.get("vectorFonts") is True)
+
+    def upload_font(
+        self,
+        local_path: Union[str, "os.PathLike[str]"],
+        family: str,
+        *,
+        name: Optional[str] = None,
+        progress: Optional[ProgressCallback] = None,
+    ) -> str:
+        """Upload one font file into a family (``POST /api/fonts/upload``).
+
+        The reader creates the family when it is new and REPLACES a file of
+        the same name without asking, so check ``list_fonts()`` first when
+        that matters. Spaces in the name become ``_``, as on the reader.
+        Returns the name the file has on the reader.
+
+        Raises:
+            UsageError: the family name is not one the reader accepts.
+            LocalPathError: ``local_path`` is not a readable regular file.
+            DeviceError: the reader refused the file.
+        """
+        problem = font_family_problem(family)
+        if problem:
+            raise UsageError(problem[0].upper() + problem[1:] + ".")
+        local = os.fspath(local_path)
+        if not os.path.exists(local):
+            raise LocalPathError("{0} does not exist on this computer.".format(local))
+        if not os.path.isfile(local):
+            raise LocalPathError("{0} is not a regular file.".format(local))
+        if name is None:
+            name = os.path.basename(os.path.abspath(local))
+        name = name.replace(" ", "_")
+        validate_name(name)
+        try:
+            handle = open(local, "rb")
+        except OSError as exc:
+            raise LocalPathError("Cannot read {0}: {1}".format(local, exc.strerror or exc)) from exc
+        with handle:
+            size = os.fstat(handle.fileno()).st_size
+            data = self._http_upload(handle, size, "", name, False, progress, font_family=family)
+        try:
+            reply = _parse_json(data)
+        except XPointError:
+            reply = None
+        if not (isinstance(reply, dict) and reply.get("ok") is True):
+            raise DeviceError(
+                "The reader's answer to the upload of font file {0} could not be understood."
+                .format(name), status=200, method="POST", path="/api/fonts/upload",
+                device_message=_text(data)[:_MAX_SAID] or None)
+        return name
+
+    def delete_font_family(self, family: str) -> None:
+        """Delete one installed font family (``POST /api/fonts/delete``).
+
+        The reader answers "ok" for a family that is not installed, so check
+        ``list_fonts()`` first to tell the two apart.
+        """
+        problem = font_family_problem(family)
+        if problem:
+            raise UsageError(problem[0].upper() + problem[1:] + ".")
+        status, _, data = self.request(
+            "POST", "/api/fonts/delete", body=json.dumps({"family": family}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, max_bytes=MAX_TEXT_BYTES)
+        if status >= 400:
+            raise _error_for_response(status, _text(data), method="POST",
+                                      path="/api/fonts/delete",
+                                      action="delete the font family {0}".format(family))
+
+    # --- settings --------------------------------------------------------------
+
     def get_settings(self, keys: Optional[Sequence[str]] = None) -> List[Setting]:
         """``GET /api/settings`` (optionally only ``keys``; unknown keys are
         silently left out by the device)."""
@@ -1301,10 +1558,14 @@ class DeviceClient:
                 "The reader's settings list could not be understood.",
                 status=status, method="GET", path="/api/settings", device_message=_text(data)[:200] or None,
             )
-        return [
+        found = [
             Setting._from_json(item) for item in parsed
             if isinstance(item, dict) and isinstance(item.get("key"), str)
         ]
+        if keys is not None:
+            # Firmware before 2.1.0 ignores ?keys= and sends every setting.
+            found = [setting for setting in found if setting.key in wanted]
+        return found
 
     def set_settings(self, values: Mapping[str, Union[int, str]]) -> int:
         """``POST /api/settings`` with a JSON object; returns the device's

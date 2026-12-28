@@ -8,8 +8,10 @@ feature requests upstream, not here.
 ## The most useful contribution right now
 
 **Tell us how it behaves on a real reader.** Version 0.1.0 was written by
-reading the firmware source and tested only against a simulated device. Every
-confirmation, and every difference, is valuable. See
+reading the firmware source. Its automated tests use a simulated device, and
+it has been checked by hand on one Xteink X4 with firmware 2.0.0 over Wi-Fi.
+Firmware 2.1.0, the reader's hotspot and every other model are unconfirmed.
+Every confirmation, and every difference, is valuable. See
 [Reporting device behaviour](#reporting-device-behaviour) below.
 
 ## Getting set up
@@ -95,8 +97,8 @@ that can write to your device.
 
 ### Keep it small
 
-The tool is nine commands: `find`, `info`, `ls`, `send`, `pull`, `rm`, `mv`,
-`mkdir` and `settings`. Its main user is an AI agent, then scripts, then
+The tool is eleven commands: `find`, `info`, `ls`, `send`, `pull`, `rm`,
+`mv`, `mkdir`, `settings`, `fonts` and `sleep`. Its main user is an AI agent, then scripts, then
 people at a terminal. Anything that can be composed from those commands and
 ordinary tools belongs in [docs/recipes.md](docs/recipes.md), not in the
 code. Proposals for new commands will usually be declined; prefer deleting

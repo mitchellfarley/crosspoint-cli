@@ -11,12 +11,13 @@ change between minor versions.
 
 Everything below is planned for the first release, 0.1.0. It was written from
 the [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
-firmware source at tag 2.1.0 and tested against a simulated device only. It
-has not yet been confirmed on a physical reader.
+firmware source at tag 2.1.0. The automated tests use a simulated device. On
+2026-12-28 every command was run by hand against a physical Xteink X4 with
+firmware 2.0.0 over Wi-Fi, and worked.
 
 ### Added
 
-- Nine small commands, designed to be run by an AI agent or a script:
+- Eleven small commands, designed to be run by an AI agent or a script:
   - `xpoint find`: discover readers on the local network (UDP broadcast, then
     `crosspoint.local`, then the hotspot address).
   - `xpoint info`: firmware version, model, network mode, signal, uptime and
@@ -28,8 +29,19 @@ has not yet been confirmed on a physical reader.
   - `xpoint rm`, `xpoint mv`, `xpoint mkdir`: delete, move, rename and create,
     including recursive delete and folder moves.
   - `xpoint settings list`, `get` and `set`: read and change device settings.
+  - `xpoint fonts list`, `add` and `rm`: show, install and delete the extra
+    font families on the SD card, through the firmware's font API. A folder
+    is one family; a file named `Family_SIZE.cpfont` goes to that family;
+    `--family` names it otherwise. Files are checked before they are sent,
+    an existing file is not replaced without `--overwrite`, and the result
+    is read back from the reader. `rm` needs `--yes`.
+  - `xpoint sleep list`, `add` and `rm`: show, add and delete the `.bmp`
+    pictures the reader shows while asleep (the `/sleep` folder). `add`
+    checks the BMP header first, and `list` and `add` say when the reader's
+    Sleep Screen setting means the pictures are not shown. `rm` needs
+    `--yes`.
 - Agent-first behaviour:
-  - No command ever waits for input. `rm` needs `--yes`; overwriting needs
+  - No command ever waits for input. Deleting needs `--yes`; overwriting needs
     `--overwrite`; `mv` never overwrites.
   - `--json` on every command: one JSON object on standard output, for
     success and for failure.
@@ -40,11 +52,22 @@ has not yet been confirmed on a physical reader.
 - Device address from `--host`, `XPOINT_HOST`, a config file, or discovery.
 - `AGENTS.md`, and an installable agent skill in `skills/xpoint/`.
 - Recipes (`docs/recipes.md`) for mirroring a folder, backing up the card,
-  staging a firmware update and sending a web page or note, built from the
-  nine commands and ordinary tools.
+  staging a firmware update, installing an official font and sending a web
+  page or note, built from the eleven commands and ordinary tools.
 - A simulated device (`tests/mock_device.py`) and a test suite that runs
   without hardware and without network access, on Python 3.9, 3.11 and 3.13
   in continuous integration.
+
+### Fixed
+
+- `xpoint settings get KEY` returned every setting on firmware 2.0.0, which
+  ignores the `?keys=` filter that 2.1.0 added. `xpoint` now filters the
+  reply itself, so only the keys asked for come back on either version.
+- `mv` and `mkdir` no longer end an "already exists" error with a hint that
+  names `--overwrite` and `--skip-existing`, flags those commands do not
+  have. The hint now says what those commands can do.
+- The firmware warning now appears for versions older than 2.0.0, the oldest
+  version checked on a real reader (it was 2.1.0).
 
 ### Removed before the first release
 
@@ -60,10 +83,13 @@ tool small; none of them was ever released.
 
 ### Known limitations
 
-- Not verified on real hardware.
+- Checked on real hardware with one reader only: an Xteink X4 on firmware
+  2.0.0, joined to a Wi-Fi network. Firmware 2.1.0, the reader's own
+  hotspot, the X3 and other models, and macOS and Windows are unconfirmed.
+- Fonts and pictures are sent as they are: no font or image conversion.
 - No battery level or free-space figures: the firmware does not expose them.
 - No file dates or checksums: the firmware reports names and sizes only.
 - Firmware cannot be installed remotely.
-- Wi-Fi, OPDS, font and plugin management are not covered.
+- Wi-Fi, OPDS and plugin management are not covered.
 
 [Unreleased]: https://github.com/mitchellfarley/crosspoint-cli/commits/main

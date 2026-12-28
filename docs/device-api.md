@@ -2,8 +2,11 @@
 
 This is the contract `xpoint` is built against. It was written by reading the
 firmware source at tag `2.1.0` of
-<https://github.com/crosspoint-reader/crosspoint-reader> (MIT). **No physical
-device was available**, so nothing here has been confirmed on hardware.
+<https://github.com/crosspoint-reader/crosspoint-reader> (MIT). No physical
+device was available when it was written. Since then the requests `xpoint`
+uses have been exercised on one real reader running firmware 2.0.0; section
+18 says exactly what that covered. Everything else is still unconfirmed on
+hardware.
 
 How to read this document:
 
@@ -555,7 +558,10 @@ VERIFIED: `CrossPointWebServer.cpp:1582-1687`; setting definitions in
 `src/SettingsList.cpp`.
 
 Optional query `keys=a,b,c` (comma-separated, no spaces) returns only those
-keys; unknown keys are ignored.
+keys; unknown keys are ignored. **This filter is new in 2.1.0.** Firmware
+2.0.0 ignores `keys` and returns every setting (seen on a real reader; the
+2.0.0 handler never reads the argument), so a client must filter the reply
+itself.
 
 Response `200 application/json`, chunked, a JSON array:
 
@@ -732,7 +738,7 @@ a client must let the user name the board explicitly.
 
 ---
 
-## 11. Other endpoints (not used by `xpoint` 0.1)
+## 11. Other endpoints (not used by `xpoint` 0.1, except fonts)
 
 VERIFIED to exist in the route table (`CrossPointWebServer.cpp:296-364`);
 see upstream `docs/webserver-endpoints.md` for their contracts.
@@ -740,7 +746,7 @@ see upstream `docs/webserver-endpoints.md` for their contracts.
 | Area | Endpoints | Handler lines |
 |---|---|---|
 | Web UI pages and assets | `GET /`, `/files`, `/settings`, `/fonts`, `/plugins`, `/plugins-run`, `/js/jszip.min.js`, `/js/epub-optimizer.js`, `/js/plugin-host.js`, `/assets/web.css`, `/assets/icons.svg`, `/assets/crosspoint-icon.svg` (gzip-encoded, ETag, `304` support) | 675-708 |
-| SD fonts | `GET /api/fonts`, `POST /api/fonts/upload` (multipart: `family`, `file`), `POST /api/fonts/delete` (JSON `{"family":…}`) | 3255-3530 |
+| SD fonts | `GET /api/fonts`, `POST /api/fonts/upload` (multipart: `family`, `file`), `POST /api/fonts/delete` (JSON `{"family":…}`). Used by `xpoint fonts`; see section 16. | 3255-3530 |
 | OPDS servers | `GET /api/opds`, `POST /api/opds`, `POST /api/opds/delete` (passwords never returned) | 1783-1948 |
 | Saved Wi-Fi | `GET /api/wifi`, `POST /api/wifi`, `POST /api/wifi/delete` (passwords never returned) | 1951-2090 |
 | Plugins | `GET /api/plugins`, `GET /plugin`, `POST /api/relay`, `/api/crypto`, `/api/fetch`, `/api/book-key`, `/api/plugin-fs`, `POST /api/plugin-jobs`, `GET /api/plugin-jobs/claim`, `POST /api/plugin-jobs/complete`, `GET /api/plugin-jobs/status` | 2144-3058 |
@@ -789,10 +795,19 @@ What a client should check on connect:
    CrossPoint-style device.
 2. If `firmwareFamily` is present and not `crosspoint` → a fork; warn that
    behaviour may differ.
-3. Parse `version` leniently. If below `2.1.0`, warn that the device is
-   older than the firmware this tool was written against (older releases
+3. Parse `version` leniently. If below `2.0.0`, warn that the device is
+   older than any firmware this tool has been checked with (older releases
    may lack `/rename`, `/move`, `overwrite`, `firmwareFamily`; this was not
    audited). Never refuse to run solely because of the version.
+
+Known differences between 2.0.0 and 2.1.0 in the requests `xpoint` uses:
+
+- `GET /api/settings?keys=` filters only from 2.1.0 (section 8.1).
+- `GET /api/fonts` gained the `vectorFonts` field in the upstream endpoint
+  doc for 2.1.0. A reader running 2.0.0 was seen to send it too.
+- `GET /api/status` gained `embeddedFonts` in 2.1.0.
+- On an X4, 2.0.0 lists the frontlight settings; the 2.1.0 endpoint doc says
+  settings for hardware the board lacks are left out.
 
 ---
 
@@ -813,4 +828,162 @@ What a client should check on connect:
 - `/api/status.device` strings for boards other than X3/X4.
 - Whether upload methods create missing parent folders (assumed not).
 - Real-world throughput, timeouts and behaviour under weak Wi-Fi.
-- Behaviour of firmware older than 2.1.0 and of forks.
+- Behaviour of firmware older than 2.0.0 and of forks.
+- Firmware 2.1.0 on real hardware (section 18 covers 2.0.0 only).
+
+---
+
+## 16. Font management (`/api/fonts`)
+
+VERIFIED: `CrossPointWebServer.cpp:3299-3530` at tag `2.1.0` (handlers
+`handleFontList`, `handleFontUploadData`, `handleFontUpload`,
+`handleFontDelete`) and `src/FontInstaller.cpp`. The three handlers are the
+same in 2.0.0 apart from how the list is streamed. All three requests were
+also run on a real reader with firmware 2.0.0 (section 18).
+
+Fonts live on the SD card in two roots, `/.fonts` (hidden, used for new
+families when neither root exists) and `/fonts`, one sub-folder per family.
+Both roots are read; the same family name in both resolves to `/.fonts`.
+
+### 16.1 `GET /api/fonts`
+
+Response `200 application/json`, chunked:
+
+```json
+{
+  "maxFamilies": 128,
+  "vectorFonts": false,
+  "families": [
+    {"name": "Literata", "sizes": [12, 14, 16, 18],
+     "files": [{"name": "Literata_12.cpfont", "size": 123456}]}
+  ]
+}
+```
+
+- `vectorFonts` is `true` only on boards with external RAM. Then `.ttf` and
+  `.otf` uploads are accepted as well as `.cpfont`. On other boards,
+  including the X3 and X4, only `.cpfont` is.
+- `sizes` holds the point sizes of the family's `.cpfont` files. `[0]` means
+  a font file with no fixed point size (a vector font).
+- A reader with no SD fonts answers `"families": []`.
+- If the device runs out of memory while writing the list it leaves the JSON
+  unterminated, so a reply that does not parse is a failed read, not an
+  empty list.
+
+### 16.2 `POST /api/fonts/upload`
+
+`multipart/form-data` with a text field `family` and one file part `file`.
+The reader's own Fonts page sends `family` first, and so does `xpoint`.
+INFERRED: the field must come before the file for the handler to see it
+when the file part starts.
+
+The handler checks, in this order:
+
+1. `family`: not empty, no `..`, `/` or `\`, and only ASCII letters, digits,
+   `-` and `_`.
+2. The file name, after replacing each space with `_`: a base name of
+   letters, digits, `-` and `_` plus `.cpfont` (or `.ttf`/`.otf` when
+   `vectorFonts` is true). No other dots.
+3. The first 8 bytes: `CPFONT\0\0` for a `.cpfont` file; for vector fonts
+   the first 4 bytes are `00 01 00 00`, `OTTO` or `true`.
+
+It creates the family folder when needed (in the root the family already
+uses, else the default root) and writes the file there.
+**An existing file of the same name is replaced without any check or
+flag.** There is no `overwrite` parameter.
+
+Replies: `200 {"ok":true}`, or `400 {"error":"Invalid font file"}` for every
+failure (bad name, bad marker, write error); the reason is only in the
+device log. A rejected or aborted upload removes its partial file.
+
+The `.cpfont` format has a version number (bytes 8-9 of the file; `4` in
+firmware 2.0.0, 2.1.0 and `develop` as of 2026-12-28). The upload handler
+does not check it; the reader checks it when it loads the font. Ready-made
+families for format 4 are published at
+`https://github.com/crosspoint-reader/crosspoint-fonts/releases/download/sd-fonts-m1-b4/`
+(`fonts.json` lists every file with its `size` and `crc32`).
+
+### 16.3 `POST /api/fonts/delete`
+
+Body: JSON `{"family": "Literata"}`. Deletes the family's folder from both
+roots.
+
+Replies: `200 {"ok":true}`; `400 {"error":"Invalid request"}` when the body
+is not JSON with a string `family`; `500 {"error":"Delete failed"}` for an
+invalid family name or a folder that could not be removed.
+**A family that is not installed also answers `200 {"ok":true}`**, so a
+client that wants to report "not found" must read the list first.
+
+Loose font files placed directly in a font root (not in a family folder)
+cannot be deleted with this request.
+
+### 16.4 Selecting a font
+
+Installing a font does not select it. An installed family appears as an
+option of the `fontFamily` setting (seen on a reader with 2.0.0), and is
+chosen with `POST /api/settings` like any other enum. The `fontSize`
+setting's options follow the sizes the selected family ships.
+
+---
+
+## 17. Sleep images
+
+There is no request for sleep images; they are ordinary files, and the rules
+below are the reader's. VERIFIED:
+`src/activities/boot_sleep/SleepActivity.cpp` (tags `2.0.0` and `2.1.0`,
+function `selectRandomSleepFile` and the code around its call),
+`lib/GfxRenderer/Bitmap.cpp` (tag `2.1.0`), and the upstream user guide.
+
+- Custom images are used only when the `sleepScreen` setting is `Custom` or
+  `Cover + Custom`.
+- A file `/sleep.bmp` in the top folder is shown if it can be read, and then
+  the folders are not consulted.
+- Otherwise one image is picked at random from the `.bmp` files of **both**
+  `/.sleep` and `/sleep`, avoiding recent repeats.
+- `/.sleep` is a hidden name, so the HTTP API refuses to create or change
+  it (section 1.2). `/sleep` is an ordinary folder: `POST /mkdir`,
+  `POST /upload` and `POST /delete` work on it as on any other.
+- BMP files the reader can read: `BM` header, 1, 2, 4, 8, 24 or 32 bits per
+  pixel, uncompressed (`BI_RGB`), or bit masks (`BI_BITFIELDS`) with 32
+  bits.
+- An image that is exactly the size of the screen and uses the reader's
+  native 1- or 2-bit palette is drawn as it is. Any other image is scaled
+  (fit or crop, by the `sleepScreenCoverMode` setting) and dithered once,
+  and the result is cached in `/.crosspoint/sleep_<hash>.bmp`. The cache key
+  includes the file's path, size and modification time, so replacing an
+  image under the same name is picked up.
+- Transparent overlays (`/.sleep-overlay`, `/sleep-overlay`,
+  `/sleep-overlay.bmp`, `/sleep-overlay.png`, used by the `Transparent`
+  sleep screen modes) are a separate set of files. `xpoint sleep` does not
+  manage them.
+
+---
+
+## 18. Checked on hardware (2026-12-28)
+
+One reader: an Xteink X4 running CrossPoint 2.0.0, joined to a Wi-Fi
+network (`mode` `STA`), "Show Hidden Files" on. Every `xpoint` command was
+run by hand against it. What that confirmed:
+
+- Discovery by UDP "hello" (section 2.1) and `GET /api/status`.
+- `GET /api/files` for `/` and sub-folders, including recursive walks.
+- `POST /upload` with and without `overwrite=1`, files from 0 bytes to
+  5.2 MB, names with spaces, accents and brackets; `GET /download` of the
+  same files, byte for byte identical.
+- Creating folders, renaming a file, moving a file into a folder, and
+  deleting files and empty folders, as `xpoint mkdir`, `mv` and `rm` do them.
+  (`xpoint` itself refuses an existing target or a non-empty folder before
+  asking, so the device's own refusals were not exercised.)
+- `GET /api/settings` and `POST /api/settings` (one `value` setting and one
+  `enum` setting changed and changed back).
+- `GET /api/fonts`, `POST /api/fonts/upload` (new family, replace, six files
+  in one family) and `POST /api/fonts/delete` of an installed family.
+- Uploading to and deleting from `/sleep`.
+
+What it found that this document had wrong or missing: `keys=` on
+`GET /api/settings` is ignored by 2.0.0 (section 8.1).
+
+Not covered: firmware 2.1.0, hotspot (`AP`) mode, mDNS, WebDAV as such, the
+device's error replies, the X3 and other boards, interrupted
+transfers, a full SD card, and whether a sleep image sent this way is
+actually displayed when the reader sleeps.

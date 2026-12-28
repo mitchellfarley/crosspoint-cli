@@ -11,7 +11,10 @@ the firmware source, are in [device-api.md](device-api.md). The internal
 structure of the tool is in [architecture.md](architecture.md).
 
 Everything here was worked out by reading the firmware source at tag 2.1.0.
-It has been exercised against a simulated device, not yet against hardware.
+The automated tests exercise it against a simulated device. Every command
+has also been run by hand on one real reader, an Xteink X4 with firmware
+2.0.0 on a Wi-Fi network; firmware 2.1.0, the reader's hotspot and other
+models have not been checked on hardware.
 
 ## What the reader offers
 
@@ -94,10 +97,17 @@ behaviours need care, and they explain some of what `xpoint` does:
 
 ## What was left out on purpose
 
-`xpoint` is deliberately small: nine commands that each do one thing, meant
-to be driven by an AI agent or a script. Mirroring a folder, backing up the
-card, converting documents and fetching firmware are not commands. They are
-short [recipes](recipes.md) built from the nine commands and ordinary tools.
+`xpoint` is deliberately small: eleven commands that each do one thing,
+meant to be driven by an AI agent or a script. Mirroring a folder, backing
+up the card, converting documents, fonts or pictures, and fetching firmware
+are not commands. They are short [recipes](recipes.md) built from the
+eleven commands and ordinary tools.
+
+Fonts and sleep images do have commands (`xpoint fonts`, `xpoint sleep`).
+Fonts go through the firmware's own font requests and live in a hidden
+folder the file commands will not touch. Sleep images are ordinary `.bmp`
+files in `/sleep`, but the reader only shows them under rules (which
+folder, which setting, which kind of BMP) that the command checks for you.
 
 No network request can install firmware or start an update. The firmware
 installs a `.bin` file from the SD card only when a person starts and
@@ -112,5 +122,7 @@ whole test suite runs against it on `127.0.0.1`.
 
 It is only as accurate as that reading. Where a real reader behaves
 differently, the simulator and the client are both wrong in the same way and
-the tests will not notice. That is why reports from real hardware matter; see
+the tests will not notice. The first run on a real reader found one such
+difference (firmware 2.0.0 ignores the filter on the settings list). That
+is why reports from real hardware matter; see
 [CONTRIBUTING.md](../CONTRIBUTING.md).

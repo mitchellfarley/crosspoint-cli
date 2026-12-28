@@ -1,8 +1,8 @@
 # Recipes
 
-`xpoint` is nine small commands. It has no `sync`, `backup`, `convert` or
+`xpoint` is eleven small commands. It has no `sync`, `backup`, `convert` or
 `firmware` command on purpose: each of those is a few lines built from the
-nine commands and ordinary tools. This page shows how. It is written for
+eleven commands and ordinary tools. This page shows how. It is written for
 people and for AI agents alike; the short versions are in
 [AGENTS.md](../AGENTS.md).
 
@@ -11,7 +11,11 @@ and that `xpoint` knows its address (`--host`, or `XPOINT_HOST`).
 
 The scripts on this page were run against the simulated reader in
 `tests/mock_device.py`, and the firmware download against the real upstream
-2.1.0 release. None of them has been run against a physical reader. They
+2.1.0 release. Two were also done by hand on a physical Xteink X4 running
+firmware 2.0.0: installing an official font, and copying a firmware image
+to the card (the copy was read back and matched; the install on the reader
+is the person's step). The others have not been run against a physical
+reader. They
 need Python 3.9 or newer and, where shown, `curl`. They are examples to copy
 and adapt, not part of the installed tool.
 
@@ -246,10 +250,72 @@ xpoint send --to / --skip-existing "$B"/sdcard/*
 Settings are restored one at a time with `xpoint settings set KEY=VALUE`,
 using the values in `settings.json`.
 
+## Install an official font
+
+The X3 and X4 load fonts in CrossPoint's own `.cpfont` format only, and
+`xpoint` does not convert fonts. The firmware project publishes ready-made
+families, the same ones the reader offers under **Settings → Reader →
+Manage Fonts**. Each release has a `fonts.json` that lists every family and
+its files, with the size and CRC-32 of each.
+
+The release name carries the font format version: `b4` is the format of
+firmware 2.0.0 and 2.1.0. A later firmware may need a later release.
+
+```sh
+set -eu
+FAMILY=Literata
+BASE=https://github.com/crosspoint-reader/crosspoint-fonts/releases/download/sd-fonts-m1-b4
+
+xpoint fonts list                       # what is installed already
+curl -fsSL "$BASE/fonts.json" -o fonts.json
+mkdir "$FAMILY"
+
+# 1. Download every file of the family, and check size and CRC-32.
+python3 - "$FAMILY" "$BASE" <<'PY'
+import json, sys, urllib.request, zlib
+family, base = sys.argv[1], sys.argv[2]
+entry = next(f for f in json.load(open("fonts.json"))["families"] if f["name"] == family)
+for item in entry["files"]:
+    name = item["name"]
+    if "/" in name or not name.endswith(".cpfont"):
+        sys.exit("unexpected file name in fonts.json: %r" % name)
+    data = urllib.request.urlopen("%s/%s" % (base, name)).read()
+    if len(data) != item["size"] or zlib.crc32(data) != item["crc32"]:
+        sys.exit("%s does not match fonts.json" % name)
+    open("%s/%s" % (family, name), "wb").write(data)
+    print("ok", name)
+PY
+
+# 2. Send the folder: the folder name is the family name.
+xpoint fonts add "./$FAMILY"
+
+# 3. Optional: make it the reading font.
+xpoint settings set "fontFamily=$FAMILY"
+```
+
+To see the family names, read `fonts.json`
+(`python3 -c 'import json; print(*[f["name"] for f in json.load(open("fonts.json"))["families"]], sep="\n")'`).
+A Latin family is a few megabytes; Chinese, Japanese and Korean families
+are much larger. Remove one with `xpoint fonts rm --yes NAME`; choose
+another reading font first if it is the one in use.
+
+## Add a sleep screen image
+
+```sh
+xpoint sleep add beach.bmp
+xpoint sleep list
+xpoint settings set "sleepScreen=Custom"     # only if `sleep list` says the pictures are not shown
+```
+
+The picture must be an uncompressed `.bmp`; convert other formats with an
+image tool first. One the size of the reader's screen (480 x 800 on the X4)
+needs no scaling on the reader. Remove it again with
+`xpoint sleep rm --yes beach.bmp`.
+
 ## Stage a firmware update
 
-**Nothing can install firmware over the network.** The firmware has no such
-request. What it does support is installing a `.bin` file from the SD card,
+**Nothing can install firmware over the network, and so `xpoint` cannot
+start an update.** The firmware has no such request. What it does support is installing a `.bin` file from the SD card,
 started and confirmed by a person on the reader. So the job here is to fetch
 an official image, check it carefully, and copy it to the card.
 

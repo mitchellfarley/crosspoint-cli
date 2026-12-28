@@ -106,7 +106,7 @@ class SplitJoinValidate(unittest.TestCase):
         self.assertEqual(client.DEFAULT_HTTP_PORT, 80)
         self.assertEqual(client.SYSTEM_NAMES, ("System Volume Information", "XTCache"))
         self.assertEqual(client.FAT_FORBIDDEN_CHARS, '\\/:*?"<>|')
-        self.assertEqual(client.MIN_TESTED_VERSION, (2, 1, 0))
+        self.assertEqual(client.MIN_TESTED_VERSION, (2, 0, 0))
 
 
 class ErrorHierarchy(unittest.TestCase):
