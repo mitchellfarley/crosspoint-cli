@@ -33,7 +33,9 @@ settings, over Wi-Fi.
 - Not yet checked on hardware: the reader's own hotspot, the X3 and other
   models. Where the simulator and a real reader differ there,
   this tool will be wrong.
-- It has not yet been tried with any particular AI agent on a real task.
+- It has been used by one AI agent (Claude Code) on real tasks: sending
+  files, installing a font, and changing settings on the X4 above. Other
+  agents have not been tried.
 - Most of the code and documentation was written with an AI coding assistant
   (Claude), working from the firmware source.
 - It is not published on PyPI.
