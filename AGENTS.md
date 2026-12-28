@@ -8,9 +8,9 @@ source. (If you are here to change this repository's code, read
 
 `xpoint` is an unofficial community tool. It was written from the firmware
 source at tag 2.1.0. Its automated tests use a simulated reader. Every
-command has also been run by hand on one physical Xteink X4 with firmware
-2.0.0 over Wi-Fi. **Firmware 2.1.0, the reader's own hotspot and other
-models have not been checked on hardware.** Tell the user this once if they
+command has also been run by hand on one physical Xteink X4 over Wi-Fi,
+with firmware 2.0.0 and again with 2.1.0. **The reader's own hotspot and
+other models have not been checked on hardware.** Tell the user this once if they
 are about to rely on it, and prefer `--dry-run` before the first real change.
 
 ## Before you start

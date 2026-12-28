@@ -209,7 +209,7 @@ confirm.
 
 `xpoint` prints a warning, and carries on, when the reader reports a version older than
 2.0.0 or a firmware family other than `crosspoint` (a fork). The tool was
-written against 2.1.0 and checked on a real reader running 2.0.0; other
+written against 2.1.0 and checked on a real reader running 2.0.0 and 2.1.0; other
 versions may work but have not been checked. Reports either way are welcome.
 
 ## Fonts

@@ -28,9 +28,10 @@ settings, over Wi-Fi.
   at tag 2.1.0. Its automated tests run against a simulated reader written
   from that same source.
 - On 2026-12-28 every command was run by hand against a physical Xteink X4
-  running CrossPoint 2.0.0, joined to a Wi-Fi network, and worked.
-- Not yet checked on hardware: firmware 2.1.0, the reader's own hotspot, the
-  X3 and other models. Where the simulator and a real reader differ there,
+  joined to a Wi-Fi network, first with CrossPoint 2.0.0 and then with
+  2.1.0, and worked.
+- Not yet checked on hardware: the reader's own hotspot, the X3 and other
+  models. Where the simulator and a real reader differ there,
   this tool will be wrong.
 - It has not yet been tried with any particular AI agent on a real task.
 - Most of the code and documentation was written with an AI coding assistant
@@ -65,7 +66,7 @@ It works just as well from a shell script or by hand.
 
 - Python 3.9 or newer.
 - A reader running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
-  firmware (written against 2.1.0, checked on a reader running 2.0.0),
+  firmware (written against 2.1.0, checked on a reader running 2.0.0 and 2.1.0),
   **awake and showing its File Transfer
   screen**. The reader only answers while that screen is open.
 - The computer on the same network as the reader, or joined to the reader's
@@ -245,7 +246,7 @@ talks to the reader: [docs/how-it-works.md](docs/how-it-works.md) and
 | Firmware | Status |
 |---|---|
 | [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) 2.0.0 | Every command checked by hand on a physical Xteink X4 over Wi-Fi (2026-12-28). |
-| CrossPoint Reader 2.1.0 | The version the tool was written against. Tested against the simulated reader only. **Not yet confirmed on hardware.** |
+| CrossPoint Reader 2.1.0 | The version the tool was written against. Every command checked by hand on the same X4 over Wi-Fi (2026-12-28). |
 | Other CrossPoint Reader versions | Untested. `xpoint` warns when the version is older than 2.0.0. |
 | Forks | Untested. `xpoint` warns when the reader reports a different firmware family. |
 | Stock Xteink firmware | Not supported |

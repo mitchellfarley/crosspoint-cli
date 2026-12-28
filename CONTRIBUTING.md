@@ -9,8 +9,8 @@ feature requests upstream, not here.
 
 **Tell us how it behaves on a real reader.** Version 0.1.0 was written by
 reading the firmware source. Its automated tests use a simulated device, and
-it has been checked by hand on one Xteink X4 with firmware 2.0.0 over Wi-Fi.
-Firmware 2.1.0, the reader's hotspot and every other model are unconfirmed.
+it has been checked by hand on one Xteink X4 over Wi-Fi, with firmware 2.0.0
+and 2.1.0. The reader's hotspot and every other model are unconfirmed.
 Every confirmation, and every difference, is valuable. See
 [Reporting device behaviour](#reporting-device-behaviour) below.
 

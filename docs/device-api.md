@@ -4,7 +4,8 @@ This is the contract `xpoint` is built against. It was written by reading the
 firmware source at tag `2.1.0` of
 <https://github.com/crosspoint-reader/crosspoint-reader> (MIT). No physical
 device was available when it was written. Since then the requests `xpoint`
-uses have been exercised on one real reader running firmware 2.0.0; section
+uses have been exercised on one real reader running firmware 2.0.0 and then
+2.1.0; section
 18 says exactly what that covered. Everything else is still unconfirmed on
 hardware.
 
@@ -806,8 +807,8 @@ Known differences between 2.0.0 and 2.1.0 in the requests `xpoint` uses:
 - `GET /api/fonts` gained the `vectorFonts` field in the upstream endpoint
   doc for 2.1.0. A reader running 2.0.0 was seen to send it too.
 - `GET /api/status` gained `embeddedFonts` in 2.1.0.
-- On an X4, 2.0.0 lists the frontlight settings; the 2.1.0 endpoint doc says
-  settings for hardware the board lacks are left out.
+- On an X4, 2.0.0 lists the frontlight settings; 2.1.0 leaves out settings
+  for hardware the board lacks (seen on the same reader after its update).
 
 ---
 
@@ -829,7 +830,6 @@ Known differences between 2.0.0 and 2.1.0 in the requests `xpoint` uses:
 - Whether upload methods create missing parent folders (assumed not).
 - Real-world throughput, timeouts and behaviour under weak Wi-Fi.
 - Behaviour of firmware older than 2.0.0 and of forks.
-- Firmware 2.1.0 on real hardware (section 18 covers 2.0.0 only).
 
 ---
 
@@ -963,7 +963,9 @@ function `selectRandomSleepFile` and the code around its call),
 
 One reader: an Xteink X4 running CrossPoint 2.0.0, joined to a Wi-Fi
 network (`mode` `STA`), "Show Hidden Files" on. Every `xpoint` command was
-run by hand against it. What that confirmed:
+run by hand against it. The reader was then updated to 2.1.0 (from an image
+sent with `xpoint send` and installed on the reader itself) and every
+command was run against it again, with the same results. What that confirmed:
 
 - Discovery by UDP "hello" (section 2.1) and `GET /api/status`.
 - `GET /api/files` for `/` and sub-folders, including recursive walks.
@@ -983,7 +985,7 @@ run by hand against it. What that confirmed:
 What it found that this document had wrong or missing: `keys=` on
 `GET /api/settings` is ignored by 2.0.0 (section 8.1).
 
-Not covered: firmware 2.1.0, hotspot (`AP`) mode, mDNS, WebDAV as such, the
+Not covered: hotspot (`AP`) mode, mDNS, WebDAV as such, the
 device's error replies, the X3 and other boards, interrupted
 transfers, a full SD card, and whether a sleep image sent this way is
 actually displayed when the reader sleeps.

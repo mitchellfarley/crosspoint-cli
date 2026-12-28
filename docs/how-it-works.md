@@ -13,7 +13,7 @@ structure of the tool is in [architecture.md](architecture.md).
 Everything here was worked out by reading the firmware source at tag 2.1.0.
 The automated tests exercise it against a simulated device. Every command
 has also been run by hand on one real reader, an Xteink X4 with firmware
-2.0.0 on a Wi-Fi network; firmware 2.1.0, the reader's hotspot and other
+2.0.0 and then 2.1.0 on a Wi-Fi network; the reader's hotspot and other
 models have not been checked on hardware.
 
 ## What the reader offers

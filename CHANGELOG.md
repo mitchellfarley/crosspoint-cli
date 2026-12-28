@@ -12,8 +12,8 @@ change between minor versions.
 Everything below is planned for the first release, 0.1.0. It was written from
 the [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
 firmware source at tag 2.1.0. The automated tests use a simulated device. On
-2026-12-28 every command was run by hand against a physical Xteink X4 with
-firmware 2.0.0 over Wi-Fi, and worked.
+2026-12-28 every command was run by hand against a physical Xteink X4 over
+Wi-Fi, first with firmware 2.0.0 and then with 2.1.0, and worked.
 
 ### Added
 

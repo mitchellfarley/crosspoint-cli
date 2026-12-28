@@ -9,8 +9,8 @@ description: Operate an e-reader running CrossPoint Reader firmware (for example
 CrossPoint Reader firmware runs on its File Transfer screen. It was written
 from the firmware source at tag 2.1.0. Its automated tests use a simulated
 reader, and every command has been run by hand on one physical Xteink X4
-with firmware 2.0.0 over Wi-Fi. Firmware 2.1.0, the reader's hotspot and
-other models have not been checked on hardware. Say so once if the user is
+over Wi-Fi, with firmware 2.0.0 and again with 2.1.0. The reader's hotspot
+and other models have not been checked on hardware. Say so once if the user is
 about to rely on it, and use `--dry-run` before the first real change.
 
 ## Preconditions

@@ -12,9 +12,9 @@ and that `xpoint` knows its address (`--host`, or `XPOINT_HOST`).
 The scripts on this page were run against the simulated reader in
 `tests/mock_device.py`, and the firmware download against the real upstream
 2.1.0 release. Two were also done by hand on a physical Xteink X4 running
-firmware 2.0.0: installing an official font, and copying a firmware image
-to the card (the copy was read back and matched; the install on the reader
-is the person's step). The others have not been run against a physical
+firmware 2.0.0: installing an official font, and staging a firmware image
+to the card (the copy was read back and matched, and the person then
+installed it on the reader, which came up on 2.1.0). The others have not been run against a physical
 reader. They
 need Python 3.9 or newer and, where shown, `curl`. They are examples to copy
 and adapt, not part of the installed tool.

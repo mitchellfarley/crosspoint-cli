@@ -1095,7 +1095,8 @@ CLI rules:
 On 2026-12-28 every command (`find`, `info`, `ls`, `send`, `pull`, `rm`,
 `mv`, `mkdir`, `settings list`/`get`/`set`, `fonts`, `sleep`) was run by
 hand against a physical Xteink X4 running CrossPoint 2.0.0, joined to a
-Wi-Fi network (`STA` mode), and worked. Two differences from the simulated
+Wi-Fi network (`STA` mode), and worked. The same reader was then updated to
+2.1.0 and every command was run again, and worked. Two differences from the simulated
 device were found and fixed:
 
 - Firmware 2.0.0 ignores `GET /api/settings?keys=` (added in 2.1.0) and
@@ -1108,8 +1109,7 @@ device were found and fixed:
 `MIN_TESTED_VERSION` is `(2, 0, 0)`: the warning of section 10.4 rule 7 is
 for firmware older than 2.0.0.
 
-Not yet checked on hardware: firmware 2.1.0, the reader's own hotspot (`AP`
-mode), the X3 and other models, and macOS and Windows as the computer. The
+Not yet checked on hardware: the reader's own hotspot (`AP` mode), the X3 and other models, and macOS and Windows as the computer. The
 automated suite still runs against `tests/mock_device.py` only.
 
 ### 18.5 Mock device
